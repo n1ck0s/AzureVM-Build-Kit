@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "packages": [
+    {
+      "id": "iis",
+      "name": "IIS Web Server",
+      "description": "Installs IIS and its management tools. Sites and certificates require separate configuration.",
+      "version": "1.0.0",
+      "script": "Scripts/Install-IIS.ps1",
+      "sha256": "6277100A016E7A99F28A039B968B5A578B2A01F0A92CFFD0B6BE3351F2BD5207",
+      "dependsOn": [],
+      "enabled": true
+    },
+    {
+      "id": "file-server",
+      "name": "Windows File Server",
+      "description": "Installs the File Server role. Shares, permissions, and data disks require separate configuration.",
+      "version": "1.0.0",
+      "script": "Scripts/Install-FileServer.ps1",
+      "sha256": "6098831A6FCFF6AA25E9A310F5FAA3075518FACE7760FB5D96FFD7094AC98078",
+      "dependsOn": [],
+      "enabled": true
+    },
+    {
+      "id": "windows-backup",
+      "name": "Windows Server Backup",
+      "description": "Installs the backup feature. No backup policy, destination, or schedule is created.",
+      "version": "1.0.0",
+      "script": "Scripts/Install-WindowsBackup.ps1",
+      "sha256": "D22F9AEE4C296231B470204F19B9B0FECEF48700AA61694D5707DBE31921DE89",
+      "dependsOn": [],
+      "enabled": true
+    }
+  ],
+  "roles": [
+    {
+      "id": "generic",
+      "name": "General purpose",
+      "description": "Windows Server without additional packages.",
+      "packageIds": []
+    },
+    {
+      "id": "web",
+      "name": "Web server",
+      "description": "Windows Server with IIS. Customize the package selection before deployment.",
+      "packageIds": [
+        "iis"
+      ]
+    },
+    {
+      "id": "file",
+      "name": "File server",
+      "description": "Windows Server with the File Server role. No shares are created automatically.",
+      "packageIds": [
+        "file-server"
+      ]
+    },
+    {
+      "id": "custom",
+      "name": "Custom build",
+      "description": "Select the reviewed packages required for this server.",
+      "packageIds": []
+    }
+  ]
+}

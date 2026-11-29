@@ -1,0 +1,283 @@
+#requires -Version 7.0
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$script:TemplatePath = Join-Path $PSScriptRoot '../Templates/windows-vm.json'
+
+function Get-BuilderValue {
+    param($Object, [string]$Name, $Default = $null)
+    if ($null -eq $Object) { return $Default }
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($Name)) { return $Object[$Name] }
+    } elseif ($null -ne $Object.PSObject.Properties[$Name]) { return $Object.$Name }
+    return $Default
+}
+
+function Initialize-BuilderAzure {
+    [CmdletBinding()]
+    param()
+    $required = @('Az.Accounts', 'Az.Resources', 'Az.Compute', 'Az.Network')
+    $missing = @($required | Where-Object { -not (Get-Module -ListAvailable -Name $_) })
+    if ($missing.Count) {
+        throw "Missing PowerShell modules: $($missing -join ', '). Install-Module Az -Scope CurrentUser, then restart the builder."
+    }
+    foreach ($name in $required) { Import-Module $name -ErrorAction Stop }
+    Disable-AzContextAutosave -Scope Process | Out-Null
+}
+
+function Connect-BuilderAzure {
+    [CmdletBinding()]
+    param([switch]$UseDeviceAuthentication)
+    Initialize-BuilderAzure
+    # The WPF selectors own subscription selection. Disable console prompts and WAM's
+    # parent-window requirement in this process only; browser/device authentication
+    # remains interactive. Every deployment also checks the explicitly chosen context.
+    Update-AzConfig -LoginExperienceV2 Off -EnableLoginByWam $false -EnableErrorRecordsPersistence $false -Scope Process -Confirm:$false -ErrorAction Stop | Out-Null
+    $arguments = @{ Scope = 'Process'; SkipContextPopulation = $true; ErrorAction = 'Stop'; InformationAction = 'Continue' }
+    if ($UseDeviceAuthentication) { $arguments.UseDeviceAuthentication = $true }
+    Connect-AzAccount @arguments | Out-Null
+    Get-AzSubscription -ErrorAction Stop | Where-Object State -eq 'Enabled' | ForEach-Object {
+        [pscustomobject]@{
+            Id = [string]$_.Id
+            Name = [string]$_.Name
+            TenantId = [string]$_.TenantId
+            DisplayName = "$($_.Name) [$($_.Id)]"
+        }
+    } | Sort-Object Name
+}
+
+function Get-BuilderContext {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][guid]$SubscriptionId, [Parameter(Mandatory)][guid]$TenantId)
+    Initialize-BuilderAzure
+    Set-AzContext -SubscriptionId $SubscriptionId.ToString() -TenantId $TenantId.ToString() -Scope Process -ErrorAction Stop
+}
+
+function Get-BuilderLocations {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Context)
+    Get-AzLocation -DefaultProfile $Context -ErrorAction Stop |
+        Where-Object { @($_.Providers) -contains 'Microsoft.Compute' } |
+        ForEach-Object { [pscustomobject]@{ Name = $_.Location; Location = $_.Location; DisplayName = $_.DisplayName } } |
+        Sort-Object DisplayName
+}
+
+function Get-BuilderResourceGroups {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Context)
+    Get-AzResourceGroup -DefaultProfile $Context -ErrorAction Stop |
+        ForEach-Object { [pscustomobject]@{ Name = $_.ResourceGroupName; ResourceGroupName = $_.ResourceGroupName; DisplayName = $_.ResourceGroupName; Location = $_.Location } } |
+        Sort-Object Name
+}
+
+function Get-BuilderSubnets {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Location, [Parameter(Mandatory)]$Context)
+    $reserved = @('GatewaySubnet', 'AzureBastionSubnet', 'AzureFirewallSubnet', 'AzureFirewallManagementSubnet', 'RouteServerSubnet')
+    foreach ($network in @(Get-AzVirtualNetwork -DefaultProfile $Context -ErrorAction Stop)) {
+        if ($network.Location -ne $Location) { continue }
+        foreach ($subnet in @($network.Subnets)) {
+            if ($subnet.Name -in $reserved -or @(Get-BuilderValue $subnet 'Delegations' @()).Count -gt 0) { continue }
+            [pscustomobject]@{
+                Id = $subnet.Id
+                Name = $subnet.Name
+                DisplayName = "$($network.ResourceGroupName) / $($network.Name) / $($subnet.Name)"
+            }
+        }
+    }
+}
+
+function Get-BuilderSkus {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Location, [Parameter(Mandatory)]$Context)
+    foreach ($sku in @(Get-AzComputeResourceSku -Location $Location -DefaultProfile $Context -ErrorAction Stop)) {
+        if ($sku.ResourceType -ne 'virtualMachines' -or $Location -notin @($sku.Locations)) { continue }
+        $capabilities = @{}
+        foreach ($entry in @($sku.Capabilities)) { $capabilities[[string]$entry.Name] = [string]$entry.Value }
+        if (-not $capabilities.ContainsKey('HyperVGenerations') -or ($capabilities.HyperVGenerations -split ',' | ForEach-Object Trim) -notcontains 'V2') { continue }
+        if ($capabilities['TrustedLaunchDisabled'] -eq 'True') { continue }
+        if ($capabilities['CpuArchitectureType'] -and $capabilities['CpuArchitectureType'] -ne 'x64') { continue }
+        $blocked = $false
+        foreach ($restriction in @(Get-BuilderValue $sku 'Restrictions' @())) {
+            # The builder creates regional VMs; zone-only restrictions do not prohibit them.
+            if ($restriction.Type -ne 'Location') { continue }
+            $values = @(Get-BuilderValue $restriction 'Values' @())
+            $info = Get-BuilderValue $restriction 'RestrictionInfo'
+            $restrictedLocations = @($values) + @(Get-BuilderValue $info 'Locations' @())
+            if ($restrictedLocations.Count -eq 0 -or $Location -in $restrictedLocations) { $blocked = $true }
+        }
+        if ($blocked) { continue }
+        $cores = 0; $memory = 0.0
+        [void][int]::TryParse($capabilities['vCPUs'], [ref]$cores)
+        [void][double]::TryParse($capabilities['MemoryGB'], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$memory)
+        [pscustomobject]@{
+            Name = $sku.Name
+            DisplayName = "$($sku.Name) | $cores vCPU | $memory GB"
+            Cores = $cores
+            MemoryGB = $memory
+            PremiumIO = ($capabilities['PremiumIO'] -eq 'True')
+        }
+    }
+}
+
+function Assert-BuilderTarget {
+    param([Parameter(Mandatory)]$Plan, [Parameter(Mandatory)]$Context)
+    $errors = @(Test-BuildPlan -Plan $Plan)
+    if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+    if ([string]$Context.Subscription.Id -ne [string]$Plan.SubscriptionId -or [string]$Context.Tenant.Id -ne [string]$Plan.TenantId) {
+        throw 'The Azure context does not match the subscription and tenant in the build plan. Select the intended subscription again.'
+    }
+    $resourceGroup = Get-AzResourceGroup -Name $Plan.ResourceGroupName -DefaultProfile $Context -ErrorAction Stop
+    if ($null -eq $resourceGroup) { throw 'The selected resource group no longer exists.' }
+    $subnetMatch = [regex]::Match($Plan.SubnetId, '^/subscriptions/([^/]+)/resourceGroups/([^/]+)/providers/Microsoft\.Network/virtualNetworks/([^/]+)/subnets/([^/]+)$', 'IgnoreCase')
+    if (-not $subnetMatch.Success) { throw 'The subnet resource ID is invalid.' }
+    $network = Get-AzVirtualNetwork -ResourceGroupName $subnetMatch.Groups[2].Value -Name $subnetMatch.Groups[3].Value -DefaultProfile $Context -ErrorAction Stop
+    if ($network.Location -ne $Plan.Location) { throw 'The virtual network and VM must be in the same Azure region.' }
+    $subnets = @($network.Subnets | Where-Object Id -eq $Plan.SubnetId)
+    if ($subnets.Count -ne 1) { throw 'The selected subnet no longer exists in the virtual network.' }
+    if ($subnets[0].Name -in @('GatewaySubnet','AzureBastionSubnet','AzureFirewallSubnet','AzureFirewallManagementSubnet','RouteServerSubnet') -or @(Get-BuilderValue $subnets[0] 'Delegations' @()).Count -gt 0) {
+        throw 'Reserved and service-delegated subnets cannot be used for this VM.'
+    }
+    # Enumerating the RG propagates authorization errors instead of interpreting them as "not found".
+    $resources = @(Get-AzResource -ResourceGroupName $Plan.ResourceGroupName -DefaultProfile $Context -ErrorAction Stop)
+    $expected = @{
+        'Microsoft.Compute/virtualMachines' = [string]$Plan.VmName
+        'Microsoft.Network/networkInterfaces' = "$($Plan.VmName)-nic"
+        'Microsoft.Network/networkSecurityGroups' = "$($Plan.VmName)-nsg"
+        'Microsoft.Compute/disks' = "$($Plan.VmName)-osdisk"
+    }
+    foreach ($resource in $resources) {
+        $type = [string]$resource.ResourceType
+        if ($expected.ContainsKey($type) -and $resource.Name -eq $expected[$type]) {
+            throw "A resource named '$($resource.Name)' already exists. This builder only creates new servers; choose another VM name."
+        }
+    }
+    $skus = @(Get-BuilderSkus -Location $Plan.Location -Context $Context | Where-Object Name -eq $Plan.VmSize)
+    if ($skus.Count -ne 1) { throw 'The selected VM size is unavailable or incompatible with x64 Generation 2 Trusted Launch in this subscription and region.' }
+    if ($Plan.OsDiskType -eq 'Premium_LRS' -and -not $skus[0].PremiumIO) { throw 'This VM size does not support Premium SSD disks. Select Standard SSD or another size.' }
+    $image = Get-AzVMImage -Location $Plan.Location -PublisherName 'MicrosoftWindowsServer' -Offer 'WindowsServer' -Skus $Plan.ImageSku -Version 'latest' -DefaultProfile $Context -ErrorAction Stop
+    if ($null -eq $image -or $image.HyperVGeneration -ne 'V2') { throw 'The chosen Windows Server Generation 2 image is not available in this region.' }
+    $imageDisk = Get-BuilderValue $image 'OSDiskImage'
+    $minimumDiskSize = Get-BuilderValue $imageDisk 'SizeInGb' 0
+    if ([int]$Plan.OsDiskSizeGB -lt [int]$minimumDiskSize) { throw "The image needs an OS disk of at least $minimumDiskSize GB." }
+}
+
+function Test-BuilderDeployment {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Plan,
+        [Parameter(Mandatory)][securestring]$AdminPassword,
+        [Parameter(Mandatory)]$Context
+    )
+    Assert-BuilderTarget -Plan $Plan -Context $Context
+    $parameters = New-BuildParameters -Plan $Plan -AdminPassword $AdminPassword
+    $arguments = @{
+        ResourceGroupName = $Plan.ResourceGroupName
+        TemplateFile = $script:TemplatePath
+        TemplateParameterObject = $parameters
+        Mode = 'Incremental'
+        DefaultProfile = $Context
+        ErrorAction = 'Stop'
+    }
+    $validation = @(Test-AzResourceGroupDeployment @arguments)
+    if ($validation.Count -gt 0) {
+        $messages = @($validation | ForEach-Object { [string](Get-BuilderValue $_ 'Message' 'Azure template validation failed.') })
+        throw ($messages -join [Environment]::NewLine)
+    }
+    $whatIf = Get-AzResourceGroupDeploymentWhatIfResult @arguments -ResultFormat ResourceIdOnly
+    $whatIfError = Get-BuilderValue $whatIf 'Error'
+    if ($null -ne $whatIfError) { throw 'Azure could not produce a successful what-if result. Check permissions, policies and deployment validation in Azure.' }
+    $changes = @(Get-BuilderValue $whatIf 'Changes' @() | ForEach-Object {
+        [pscustomobject]@{ ChangeType = [string]$_.ChangeType; ResourceId = [string]$_.ResourceId }
+    })
+    if (@($changes | Where-Object ChangeType -in @('Delete','Modify')).Count) {
+        throw 'Azure what-if reports changes to existing resources. This builder only creates new servers; choose another name and review the resource group.'
+    }
+    $resourcePrefix = "/subscriptions/$($Plan.SubscriptionId)/resourceGroups/$($Plan.ResourceGroupName)/providers/"
+    $requiredCreates = @(
+        $resourcePrefix + "Microsoft.Compute/virtualMachines/$($Plan.VmName)"
+        $resourcePrefix + "Microsoft.Network/networkInterfaces/$($Plan.VmName)-nic"
+        $resourcePrefix + "Microsoft.Network/networkSecurityGroups/$($Plan.VmName)-nsg"
+    )
+    foreach ($resourceId in $requiredCreates) {
+        if (@($changes | Where-Object { $_.ResourceId -eq $resourceId -and $_.ChangeType -eq 'Create' }).Count -ne 1) {
+            throw 'Azure what-if did not confirm creation of every planned VM, NIC and NSG. Resolve incomplete validation or existing resources before deploying.'
+        }
+    }
+    $summary = ($changes | ForEach-Object { "$($_.ChangeType): $($_.ResourceId)" }) -join [Environment]::NewLine
+    [pscustomobject]@{ Valid = $true; Summary = $summary; Changes = $changes }
+}
+
+function Read-BuilderPackageResult {
+    param([Parameter(Mandatory)]$RunCommandResult, [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$ExpectedIds)
+    $messages = @((Get-BuilderValue $RunCommandResult 'Value' @()) | ForEach-Object { [string](Get-BuilderValue $_ 'Message' '') }) -join "`n"
+    $markers = [regex]::Matches($messages, '(?m)^ASB_RESULT:([A-Za-z0-9+/=]+)\s*$')
+    if ($markers.Count -ne 1) {
+        throw 'The VM exists, but application installation could not be verified. The guest result marker is missing or ambiguous. Inspect C:\ProgramData\AzureServerBuilder on the VM; do not assume success.'
+    }
+    try {
+        $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($markers[0].Groups[1].Value))
+        $result = ConvertFrom-Json -InputObject $json -ErrorAction Stop
+    } catch { throw 'The VM exists, but its application installation result is invalid. Inspect the guest installation log.' }
+    if ((Get-BuilderValue $result 'success') -isnot [bool] -or (Get-BuilderValue $result 'success') -ne $true) {
+        throw 'The VM was created, but one or more application packages failed. Inspect C:\ProgramData\AzureServerBuilder on the VM. Existing Azure resources have been retained for diagnosis.'
+    }
+    $packages = @(Get-BuilderValue $result 'packages' @())
+    if ((Get-BuilderValue $result 'rebootRequired') -isnot [bool] -or $packages.Count -ne $ExpectedIds.Count) {
+        throw 'The VM exists, but its application result is incomplete. Inspect the guest installation log.'
+    }
+    for ($index = 0; $index -lt $ExpectedIds.Count; $index++) {
+        if ((Get-BuilderValue $packages[$index] 'id') -ne $ExpectedIds[$index] -or (Get-BuilderValue $packages[$index] 'status') -ne 'succeeded') {
+            throw 'The VM exists, but its application result does not confirm every requested package. Inspect the guest installation log.'
+        }
+    }
+    return $result
+}
+
+function Invoke-BuilderDeployment {
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param(
+        [Parameter(Mandatory)]$Plan,
+        [Parameter(Mandatory)][securestring]$AdminPassword,
+        [Parameter(Mandatory)]$Context,
+        [Parameter(Mandatory)]$Catalog,
+        [scriptblock]$Log = { param($Message) Write-Verbose $Message }
+    )
+    if (-not $PSCmdlet.ShouldProcess("$($Plan.SubscriptionId)/$($Plan.ResourceGroupName)/$($Plan.VmName)", 'Create an Azure VM, NIC, NSG and disk, then install selected packages')) { return }
+    & $Log 'Checking the current Azure target and package hashes.' | Out-Null
+    # Prepare and hash-verify packages before any resource is created.
+    $expectedPackageIds = @(Resolve-BuildPackages -Catalog $Catalog -PackageIds @($Plan.PackageIds) | ForEach-Object Id)
+    $guestScript = New-PackageInstallScript -Catalog $Catalog -PackageIds @($Plan.PackageIds)
+    $null = Test-BuilderDeployment -Plan $Plan -AdminPassword $AdminPassword -Context $Context
+    $parameters = New-BuildParameters -Plan $Plan -AdminPassword $AdminPassword
+    $deploymentName = 'asb-{0}-{1}' -f $Plan.VmName, [guid]::NewGuid().ToString('N').Substring(0,12)
+    & $Log "Creating VM '$($Plan.VmName)' in '$($Plan.Location)'. Deployment: $deploymentName" | Out-Null
+    $deployment = New-AzResourceGroupDeployment -Name $deploymentName -ResourceGroupName $Plan.ResourceGroupName -TemplateFile $script:TemplatePath -TemplateParameterObject $parameters -Mode Incremental -DefaultProfile $Context -ErrorAction Stop
+    if ($deployment.ProvisioningState -ne 'Succeeded') { throw "Azure deployment '$deploymentName' did not succeed. Inspect its deployment history; partial resources are retained." }
+    $packageResult = [pscustomobject]@{ success = $true; rebootRequired = $false; packages = @() }
+    if (@($Plan.PackageIds).Count -gt 0) {
+        & $Log 'Waiting for the Azure VM agent before installing applications.' | Out-Null
+        $ready = $false
+        for ($attempt = 0; $attempt -lt 30; $attempt++) {
+            $view = Get-AzVM -ResourceGroupName $Plan.ResourceGroupName -Name $Plan.VmName -Status -DefaultProfile $Context -ErrorAction Stop
+            $agent = Get-BuilderValue $view 'VMAgent'
+            $states = @(Get-BuilderValue $agent 'Statuses' @())
+            if (@($states | Where-Object Code -eq 'ProvisioningState/succeeded').Count) { $ready = $true; break }
+            Start-Sleep -Seconds 10
+        }
+        if (-not $ready) { throw 'The VM was created but its guest agent was not ready after five minutes. Packages were not installed; inspect VM agent health and outbound connectivity.' }
+        & $Log 'Installing selected application packages. Guest logs are in C:\ProgramData\AzureServerBuilder.' | Out-Null
+        $runResult = Invoke-AzVMRunCommand -ResourceGroupName $Plan.ResourceGroupName -VMName $Plan.VmName -CommandId 'RunPowerShellScript' -ScriptString $guestScript -DefaultProfile $Context -ErrorAction Stop
+        $packageResult = Read-BuilderPackageResult -RunCommandResult $runResult -ExpectedIds $expectedPackageIds
+    }
+    & $Log 'VM deployment and selected package installation completed.' | Out-Null
+    [pscustomobject]@{
+        DeploymentName = $deploymentName
+        VmName = $Plan.VmName
+        ResourceGroupName = $Plan.ResourceGroupName
+        ProvisioningState = $deployment.ProvisioningState
+        PackageResult = $packageResult
+        RebootRequired = [bool](Get-BuilderValue $packageResult 'rebootRequired' $false)
+    }
+}
+
+Export-ModuleMember -Function Initialize-BuilderAzure, Connect-BuilderAzure, Get-BuilderContext, Get-BuilderLocations, Get-BuilderResourceGroups, Get-BuilderSubnets, Get-BuilderSkus, Test-BuilderDeployment, Invoke-BuilderDeployment

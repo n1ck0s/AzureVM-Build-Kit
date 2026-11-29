@@ -1,0 +1,5 @@
+BuildPlans/
+Logs/
+*.log
+*.zip
+*.user

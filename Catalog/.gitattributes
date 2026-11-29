@@ -1,0 +1,4 @@
+# Catalog hashes cover exact bytes. Preserve LF on Windows checkouts too.
+*.ps1 text eol=lf
+*.json text eol=lf
+*.example text eol=lf
