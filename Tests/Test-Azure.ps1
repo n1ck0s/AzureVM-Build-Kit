@@ -3,6 +3,8 @@
 $ErrorActionPreference = 'Stop'
 $module = Import-Module (Join-Path $PSScriptRoot '../Modules/ServerBuilder.Azure.psm1') -Force -PassThru
 $core = Import-Module (Join-Path $PSScriptRoot '../Modules/ServerBuilder.Core.psm1') -Force -PassThru
+$packages = Import-Module (Join-Path $PSScriptRoot '../Modules/ServerBuilder.Packages.psm1') -Force -PassThru
+$catalog = Import-PackageCatalog -CatalogPath (Join-Path $PSScriptRoot '../Catalog/catalog.json')
 $script:Passed = 0
 function Assert-True([bool]$Condition, [string]$Description) {
     if (-not $Condition) { throw "FAIL: $Description" }
@@ -17,24 +19,28 @@ function Assert-Throws([scriptblock]$Action, [string]$Pattern, [string]$Descript
 }
 
 & $module {
-    param($Core)
+    param($Core, $Packages)
     $script:RealCore = $Core
+    $script:RealPackages = $Packages
     $script:State = @{}
     function script:Test-BuildPlan { param($Plan) & $script:RealCore.ExportedCommands['Test-BuildPlan'] -Plan $Plan }
+    function script:Get-BuildOsType { param($Plan) & $script:RealCore.ExportedCommands['Get-BuildOsType'] -Plan $Plan }
+    function script:Get-BuildImageReference { param($Plan) & $script:RealCore.ExportedCommands['Get-BuildImageReference'] -Plan $Plan }
     function script:New-BuildParameters { param($Plan, $AdminPassword) & $script:RealCore.ExportedCommands['New-BuildParameters'] -Plan $Plan -AdminPassword $AdminPassword }
-    function script:Resolve-BuildPackages { param($Catalog, $PackageIds) $PackageIds | ForEach-Object { [pscustomobject]@{ Id = $_ } } }
-    function script:New-PackageInstallScript { param($Catalog, $PackageIds) if ($script:State.PackageFailure) { throw 'Package hash mismatch' }; '# offline guest script' }
+    function script:Get-PackageOsType { param($Package) & $script:RealPackages.ExportedCommands['Get-PackageOsType'] -Package $Package }
+    function script:Resolve-BuildPackages { param($Catalog, $PackageIds, $OsType) $script:State.PackageResolveOs = $OsType; & $script:RealPackages.ExportedCommands['Resolve-BuildPackages'] -Catalog $Catalog -PackageIds $PackageIds -OsType $OsType }
+    function script:New-PackageInstallScript { param($Catalog, $PackageIds, $OsType) if ($script:State.PackageFailure) { throw 'Package hash mismatch' }; $script:State.PackageScriptOs = $OsType; & $script:RealPackages.ExportedCommands['New-PackageInstallScript'] -Catalog $Catalog -PackageIds $PackageIds -OsType $OsType }
     function script:Get-AzComputeResourceSku { [CmdletBinding()]param($Location, $DefaultProfile) $script:State.Reads++; $script:State.Skus }
     function script:Get-AzResourceGroup { [CmdletBinding()]param($Name, $DefaultProfile) $script:State.Reads++; [pscustomobject]@{ ResourceGroupName = $Name; Location = 'australiasoutheast' } }
     function script:Get-AzVirtualNetwork { [CmdletBinding()]param($Name, $ResourceGroupName, $DefaultProfile) $script:State.Reads++; $script:State.Network }
     function script:Get-AzResource { [CmdletBinding()]param($ResourceGroupName, $DefaultProfile) $script:State.Reads++; $script:State.Resources }
-    function script:Get-AzVMImage { [CmdletBinding()]param($Location,$PublisherName,$Offer,$Skus,$Version,$DefaultProfile) $script:State.Reads++; [pscustomobject]@{ HyperVGeneration = 'V2'; OSDiskImage = @{ SizeInGb = 127 } } }
-    function script:Test-AzResourceGroupDeployment { [CmdletBinding()]param($ResourceGroupName,$TemplateFile,$TemplateParameterObject,$Mode,$DefaultProfile) $script:State.Reads++; $script:State.Validation }
-    function script:Get-AzResourceGroupDeploymentWhatIfResult { [CmdletBinding()]param($ResourceGroupName,$TemplateFile,$TemplateParameterObject,$Mode,$DefaultProfile,$ResultFormat) $script:State.Reads++; [pscustomobject]@{ Changes = $script:State.Changes; Error = $null } }
-    function script:New-AzResourceGroupDeployment { [CmdletBinding()]param($Name,$ResourceGroupName,$TemplateFile,$TemplateParameterObject,$Mode,$DefaultProfile) $script:State.Writes++; [pscustomobject]@{ ProvisioningState = 'Succeeded' } }
+    function script:Get-AzVMImage { [CmdletBinding()]param($Location,$PublisherName,$Offer,$Skus,$Version,$DefaultProfile) $script:State.Reads++; $script:State.ImageArguments = @{} + $PSBoundParameters; $script:State.Image }
+    function script:Test-AzResourceGroupDeployment { [CmdletBinding()]param($ResourceGroupName,$TemplateFile,$TemplateParameterObject,$Mode,$DefaultProfile) $script:State.Reads++; $script:State.ValidationArguments = @{} + $PSBoundParameters; $script:State.Validation }
+    function script:Get-AzResourceGroupDeploymentWhatIfResult { [CmdletBinding()]param($ResourceGroupName,$TemplateFile,$TemplateParameterObject,$Mode,$DefaultProfile,$ResultFormat) $script:State.Reads++; $script:State.WhatIfArguments = @{} + $PSBoundParameters; [pscustomobject]@{ Changes = $script:State.Changes; Error = $null } }
+    function script:New-AzResourceGroupDeployment { [CmdletBinding()]param($Name,$ResourceGroupName,$TemplateFile,$TemplateParameterObject,$Mode,$DefaultProfile) $script:State.Writes++; $script:State.DeploymentArguments = @{} + $PSBoundParameters; [pscustomobject]@{ ProvisioningState = 'Succeeded' } }
     function script:Get-AzVM { [CmdletBinding()]param($ResourceGroupName,$Name,[switch]$Status,$DefaultProfile) $script:State.Reads++; [pscustomobject]@{ VMAgent = @{ Statuses = @(@{ Code = 'ProvisioningState/succeeded' }) } } }
-    function script:Invoke-AzVMRunCommand { [CmdletBinding()]param($ResourceGroupName,$VMName,$CommandId,$ScriptString,$DefaultProfile) $script:State.Writes++; [pscustomobject]@{ Value = @([pscustomobject]@{ Message = $script:State.RunOutput }) } }
-} $core
+    function script:Invoke-AzVMRunCommand { [CmdletBinding()]param($ResourceGroupName,$VMName,$CommandId,$ScriptString,$DefaultProfile) $script:State.Writes++; $script:State.CommandId = $CommandId; [pscustomobject]@{ Value = @([pscustomobject]@{ Message = $script:State.RunOutput }) } }
+} $core $packages
 
 $subscription = '11111111-1111-1111-1111-111111111111'
 $tenant = '22222222-2222-2222-2222-222222222222'
@@ -57,6 +63,7 @@ function Reset-Fixtures {
         )
         $script:State = @{
             Reads = 0; Writes = 0; PackageFailure = $false; Resources = @(); Validation = @()
+            Image = [pscustomobject]@{ HyperVGeneration = 'V2'; Architecture = 'x64'; OSDiskImage = @{ SizeInGb = 127 } }
             Skus = @([pscustomobject]@{ Name = 'Standard_D2s_v5'; ResourceType = 'virtualMachines'; Locations = @('australiaeast'); Capabilities = $caps; Restrictions = @() })
             Network = [pscustomobject]@{ Name = 'private-vnet'; ResourceGroupName = 'network-rg'; Location = 'australiaeast'; Subnets = @([pscustomobject]@{ Name = 'servers'; Id = $Id; Delegations = @() }) }
             Changes = @(
@@ -88,6 +95,10 @@ Reset-Fixtures
 $preview = Test-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context
 Assert-True ($preview.Valid -and $preview.Summary -match 'Create') 'Preview validates and returns resource changes'
 Assert-True ((& $module { $script:State.Writes }) -eq 0) 'Preview makes no resource writes'
+$windowsPreviewArguments = & $module { $script:State.ValidationArguments }
+Assert-True ($windowsPreviewArguments.TemplateFile -match 'windows-vm\.json$' -and $windowsPreviewArguments.TemplateParameterObject.adminPassword -is [securestring]) 'Legacy Windows preview retains its template and SecureString password'
+$windowsImageArguments = & $module { $script:State.ImageArguments }
+Assert-True ($windowsImageArguments.PublisherName -eq 'MicrosoftWindowsServer' -and $windowsImageArguments.Offer -eq 'WindowsServer' -and $windowsImageArguments.Skus -eq '2022-datacenter-g2') 'Windows image lookup is unchanged'
 $wrong = [pscustomobject]@{ Subscription = @{ Id = [guid]::NewGuid() }; Tenant = @{ Id = $tenant } }
 Assert-Throws { Test-BuilderDeployment -Plan $plan -AdminPassword $password -Context $wrong } 'does not match' 'Mismatched Azure subscription is rejected'
 & $module { $script:State.Network.Location = 'westus' }
@@ -95,7 +106,7 @@ Assert-Throws { Test-BuilderDeployment -Plan $plan -AdminPassword $password -Con
 Reset-Fixtures
 & $module { $script:State.Resources = @(@{ ResourceType = 'Microsoft.Compute/virtualMachines'; Name = 'APP01' }) }
 Assert-Throws { Test-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context } 'already exists' 'Existing VM is never redeployed'
-Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog @{} -Confirm:$false } 'already exists' 'An existing VM also blocks the deploy action'
+Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -Confirm:$false } 'already exists' 'An existing VM also blocks the deploy action'
 Assert-True ((& $module { $script:State.Writes }) -eq 0) 'Resource collision cannot invoke deployment or application installation'
 Reset-Fixtures
 & $module { $script:State.Resources = @(@{ ResourceType = 'Microsoft.Compute/disks'; Name = 'APP01-osdisk' }) }
@@ -117,33 +128,103 @@ Reset-Fixtures
 Assert-Throws { Test-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context } 'did not confirm' 'An incomplete what-if response is rejected'
 
 Reset-Fixtures
-Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog @{} -WhatIf
+Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -WhatIf
 Assert-True ((& $module { $script:State.Reads + $script:State.Writes }) -eq 0) 'WhatIf makes no Azure calls'
 & $module { $script:State.PackageFailure = $true }
-Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog @{} -Confirm:$false } 'hash mismatch' 'Package tampering stops deployment before writes'
+Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -Confirm:$false } 'hash mismatch' 'Package tampering stops deployment before writes'
 Assert-True ((& $module { $script:State.Writes }) -eq 0) 'Package failure leaves Azure untouched'
 Reset-Fixtures
-$result = Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog @{} -Confirm:$false
+$result = Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -Confirm:$false
 Assert-True ($result.ProvisioningState -eq 'Succeeded' -and $result.RebootRequired) 'Successful guest result is returned with reboot requirement'
 Assert-True ((& $module { $script:State.Writes }) -eq 2) 'Deployment and guest command each execute once'
+Assert-True ((& $module { $script:State.CommandId }) -eq 'RunPowerShellScript') 'Windows applications still use PowerShell guest execution'
 Reset-Fixtures
 & $module { $script:State.RunOutput = 'Execution completed without a structured package result.' }
-Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog @{} -Confirm:$false } 'could not be verified' 'Missing guest marker is not reported as success'
+Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -Confirm:$false } 'could not be verified' 'Missing guest marker is not reported as success'
 Reset-Fixtures
 & $module { $script:State.RunOutput += "`n" + $script:State.RunOutput }
-Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog @{} -Confirm:$false } 'ambiguous' 'Multiple guest markers are rejected'
+Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -Confirm:$false } 'ambiguous' 'Multiple guest markers are rejected'
 Reset-Fixtures
 & $module { $script:State.RunOutput = 'ASB_RESULT:bm90LWpzb24=' }
-Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog @{} -Confirm:$false } 'result is invalid' 'Malformed guest JSON is rejected'
+Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -Confirm:$false } 'result is invalid' 'Malformed guest JSON is rejected'
 Reset-Fixtures
 & $module { $script:State.RunOutput = 'ASB_RESULT:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('{"success":false,"rebootRequired":false,"packages":[]}')) }
-Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog @{} -Confirm:$false } 'packages failed' 'Guest failure overrides a successful Azure command status'
+Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -Confirm:$false } 'packages failed' 'Guest failure overrides a successful Azure command status'
 Reset-Fixtures
 & $module { $script:State.RunOutput = 'ASB_RESULT:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('{"success":"true","rebootRequired":false,"packages":[]}')) }
-Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog @{} -Confirm:$false } 'packages failed' 'Guest success must be a Boolean'
+Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -Confirm:$false } 'packages failed' 'Guest success must be a Boolean'
 Reset-Fixtures
 & $module { $script:State.RunOutput = 'ASB_RESULT:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('{"success":true,"rebootRequired":false,"packages":[]}')) }
-Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog @{} -Confirm:$false } 'incomplete' 'Missing package results cannot claim success'
+Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -Confirm:$false } 'incomplete' 'Missing package results cannot claim success'
+
+# Ubuntu uses the same orchestration with an SSH-only template and shell packages.
+$linuxPlan = $plan.Clone()
+$linuxPlan.SchemaVersion = 2
+$linuxPlan.OsType = 'Linux'
+$linuxPlan.ImageOffer = 'ubuntu-24_04-lts'
+$linuxPlan.ImageSku = 'server'
+$linuxPlan.OsDiskSizeGB = 32
+$linuxPlan.SshPublicKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea offline-public-test-key'
+$linuxPlan.RoleId = 'ubuntu-web'
+$linuxPlan.PackageIds = @('nginx')
+function Reset-LinuxFixtures {
+    Reset-Fixtures
+    & $module {
+        $script:State.Image.OSDiskImage.SizeInGb = 30
+        $script:State.RunOutput = 'ASB_RESULT:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('{"success":true,"rebootRequired":false,"packages":[{"id":"ubuntu-base-tools","status":"succeeded","message":"ok"},{"id":"nginx","status":"succeeded","message":"ok"}]}'))
+    }
+}
+
+Reset-Fixtures
+Assert-Throws { Test-BuilderDeployment -Plan $plan -Context $context } 'Windows administrator password' 'Windows still requires a password when the adapter parameter is optional'
+Assert-True ((& $module { $script:State.Reads + $script:State.Writes }) -eq 0) 'Missing Windows credentials are rejected before Azure calls'
+Reset-LinuxFixtures
+$linuxPreview = Test-BuilderDeployment -Plan $linuxPlan -Context $context
+Assert-True $linuxPreview.Valid 'Ubuntu preview works without an administrator password'
+$linuxPreviewArguments = & $module { $script:State.ValidationArguments }
+Assert-True ($linuxPreviewArguments.TemplateFile -match 'linux-vm\.json$' -and -not $linuxPreviewArguments.TemplateParameterObject.ContainsKey('adminPassword')) 'Ubuntu preview uses Linux template without password parameter'
+Assert-True ($linuxPreviewArguments.TemplateParameterObject.sshPublicKey -eq $linuxPlan.SshPublicKey -and $linuxPreviewArguments.TemplateParameterObject.imageOffer -eq 'ubuntu-24_04-lts') 'Ubuntu template receives the selected image offer and public key'
+$linuxImageArguments = & $module { $script:State.ImageArguments }
+Assert-True ($linuxImageArguments.PublisherName -eq 'Canonical' -and $linuxImageArguments.Offer -eq 'ubuntu-24_04-lts' -and $linuxImageArguments.Skus -eq 'server' -and $linuxImageArguments.Version -eq 'latest') 'Ubuntu lookup uses the Canonical x64 server reference'
+Assert-True ((& $module { $script:State.Writes }) -eq 0) 'Ubuntu preview makes no writes'
+Reset-LinuxFixtures
+$linux26Plan = $linuxPlan.Clone(); $linux26Plan.ImageOffer = 'ubuntu-26_04-lts'
+$null = Test-BuilderDeployment -Plan $linux26Plan -AdminPassword $null -Context $context
+Assert-True ((& $module { $script:State.ImageArguments.Offer }) -eq 'ubuntu-26_04-lts') 'Ubuntu 26.04 selection is preserved in live image lookup'
+Reset-LinuxFixtures
+$linuxResult = Invoke-BuilderDeployment -Plan $linuxPlan -Context $context -Catalog $catalog -Confirm:$false
+Assert-True ($linuxResult.ProvisioningState -eq 'Succeeded' -and -not $linuxResult.RebootRequired) 'Ubuntu deployment returns verified package outcome without a password'
+$linuxDeploymentArguments = & $module { $script:State.DeploymentArguments }
+Assert-True ($linuxDeploymentArguments.TemplateFile -match 'linux-vm\.json$' -and -not $linuxDeploymentArguments.TemplateParameterObject.ContainsKey('adminPassword')) 'Ubuntu deployment uses SSH-only parameters'
+Assert-True ((& $module { $script:State.CommandId }) -eq 'RunShellScript') 'Ubuntu application installation uses RunShellScript'
+Assert-True ((& $module { $script:State.PackageResolveOs -eq 'Linux' -and $script:State.PackageScriptOs -eq 'Linux' })) 'Linux package compatibility and script generation are selected explicitly'
+Assert-True ((& $module { $script:State.Writes }) -eq 2) 'Ubuntu creates resources once and invokes packages once'
+Reset-LinuxFixtures
+Invoke-BuilderDeployment -Plan $linuxPlan -Context $context -Catalog $catalog -WhatIf
+Assert-True ((& $module { $script:State.Reads + $script:State.Writes }) -eq 0) 'Ubuntu WhatIf makes no Azure calls'
+Reset-LinuxFixtures
+$wrongPackagesPlan = $linuxPlan.Clone(); $wrongPackagesPlan.PackageIds = @('iis')
+Assert-Throws { Invoke-BuilderDeployment -Plan $wrongPackagesPlan -Context $context -Catalog $catalog -Confirm:$false } 'Windows|Linux|operating system|compatible' 'Windows packages cannot be installed on Ubuntu'
+Assert-True ((& $module { $script:State.Reads + $script:State.Writes }) -eq 0) 'Incompatible packages are rejected before any Azure calls'
+Reset-LinuxFixtures
+$wrongRolePlan = $linuxPlan.Clone(); $wrongRolePlan.RoleId = 'web'
+Assert-Throws { Invoke-BuilderDeployment -Plan $wrongRolePlan -Context $context -Catalog $catalog -Confirm:$false } 'role is incompatible' 'Windows roles cannot be used for an Ubuntu plan'
+Assert-True ((& $module { $script:State.Reads + $script:State.Writes }) -eq 0) 'Incompatible role is rejected before any Azure calls'
+Reset-LinuxFixtures
+& $module { $script:State.Image.HyperVGeneration = 'V1' }
+Assert-Throws { Test-BuilderDeployment -Plan $linuxPlan -Context $context } 'Generation 2' 'Ubuntu image must be Generation 2'
+Reset-LinuxFixtures
+& $module { $script:State.Image.Architecture = 'Arm64' }
+Assert-Throws { Test-BuilderDeployment -Plan $linuxPlan -Context $context } 'x64 architecture' 'Ubuntu image must match the x64 VM sizes'
+Reset-LinuxFixtures
+& $module { $script:State.Image.OSDiskImage.SizeInGb = 64 }
+Assert-Throws { Test-BuilderDeployment -Plan $linuxPlan -Context $context } 'at least 64 GB' 'Azure image disk minimum is enforced for Ubuntu'
+Reset-LinuxFixtures
+& $module { $script:State.RunOutput = 'Guest completed but no machine-readable result was returned.' }
+Assert-Throws { Invoke-BuilderDeployment -Plan $linuxPlan -Context $context -Catalog $catalog -Confirm:$false } '/var/log/azure-server-builder' 'Unverified Ubuntu results point to Linux guest logs'
+Reset-LinuxFixtures
+& $module { $script:State.RunOutput = 'ASB_RESULT:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('{"success":false,"rebootRequired":false,"packages":[]}')) }
+Assert-Throws { Invoke-BuilderDeployment -Plan $linuxPlan -Context $context -Catalog $catalog -Confirm:$false } 'packages failed.+/var/log/azure-server-builder' 'Failed Ubuntu packages cannot be reported as success'
 
 # Authentication options are checked without loading Az or contacting Microsoft.
 & $module {

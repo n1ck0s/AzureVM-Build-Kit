@@ -1,6 +1,11 @@
 #requires -Version 7.2
 [CmdletBinding()]
-param([switch]$SkipGui)
+param(
+    [switch]$SkipGui,
+    [switch]$SkipLinuxRunner,
+    [string]$BashPath,
+    [string]$PythonPath
+)
 $ErrorActionPreference = 'Stop'
 $project = Split-Path $PSScriptRoot -Parent
 $files = @(Get-ChildItem -LiteralPath $project -Recurse -File | Where-Object { $_.Extension -in '.ps1','.psm1' })
@@ -11,6 +16,14 @@ foreach ($file in $files) {
 }
 Write-Output "PASS: PowerShell syntax ($($files.Count) files)."
 foreach ($test in 'Test-Core.ps1','Test-Packages.ps1','Test-Azure.ps1') { & (Join-Path $PSScriptRoot $test) }
+if ($SkipLinuxRunner) {
+    Write-Warning 'SKIPPED: Synthetic Linux runner execution (-SkipLinuxRunner).'
+} else {
+    $runnerOptions = @{}
+    if ($BashPath) { $runnerOptions.BashPath = $BashPath }
+    if ($PythonPath) { $runnerOptions.PythonPath = $PythonPath }
+    & (Join-Path $PSScriptRoot 'Test-LinuxRunner.ps1') @runnerOptions
+}
 if (-not $SkipGui) {
     & (Join-Path $project 'Start-AzureServerBuilder.ps1') -Demo -SmokeTest
 }

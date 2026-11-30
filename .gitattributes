@@ -1,0 +1,2 @@
+# Modules contain generated Bash/Python here-strings; keep their source portable.
+*.psm1 text eol=lf

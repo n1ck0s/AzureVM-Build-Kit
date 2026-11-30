@@ -1,7 +1,18 @@
 #requires -Version 7.0
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$script:TemplatePath = Join-Path $PSScriptRoot '../Templates/windows-vm.json'
+
+function Get-BuilderTemplatePath {
+    param([Parameter(Mandatory)]$Plan)
+    $fileName = if ((Get-BuildOsType -Plan $Plan) -eq 'Linux') { 'linux-vm.json' } else { 'windows-vm.json' }
+    Join-Path $PSScriptRoot "../Templates/$fileName"
+}
+
+function Get-BuilderGuestLogPath {
+    param([ValidateSet('Windows','Linux')][string]$OsType = 'Windows')
+    if ($OsType -eq 'Linux') { return '/var/log/azure-server-builder' }
+    return 'C:\ProgramData\AzureServerBuilder'
+}
 
 function Get-BuilderValue {
     param($Object, [string]$Name, $Default = $null)
@@ -154,8 +165,11 @@ function Assert-BuilderTarget {
     $skus = @(Get-BuilderSkus -Location $Plan.Location -Context $Context | Where-Object Name -eq $Plan.VmSize)
     if ($skus.Count -ne 1) { throw 'The selected VM size is unavailable or incompatible with x64 Generation 2 Trusted Launch in this subscription and region.' }
     if ($Plan.OsDiskType -eq 'Premium_LRS' -and -not $skus[0].PremiumIO) { throw 'This VM size does not support Premium SSD disks. Select Standard SSD or another size.' }
-    $image = Get-AzVMImage -Location $Plan.Location -PublisherName 'MicrosoftWindowsServer' -Offer 'WindowsServer' -Skus $Plan.ImageSku -Version 'latest' -DefaultProfile $Context -ErrorAction Stop
-    if ($null -eq $image -or $image.HyperVGeneration -ne 'V2') { throw 'The chosen Windows Server Generation 2 image is not available in this region.' }
+    $imageReference = Get-BuildImageReference -Plan $Plan
+    $image = Get-AzVMImage -Location $Plan.Location -PublisherName $imageReference.Publisher -Offer $imageReference.Offer -Skus $imageReference.Sku -Version $imageReference.Version -DefaultProfile $Context -ErrorAction Stop
+    if ($null -eq $image -or (Get-BuilderValue $image 'HyperVGeneration') -ne 'V2') { throw 'The chosen Generation 2 operating system image is not available in this region.' }
+    $imageArchitecture = Get-BuilderValue $image 'Architecture'
+    if ($imageArchitecture -and $imageArchitecture -ne 'x64') { throw 'The chosen operating system image must use the x64 architecture.' }
     $imageDisk = Get-BuilderValue $image 'OSDiskImage'
     $minimumDiskSize = Get-BuilderValue $imageDisk 'SizeInGb' 0
     if ([int]$Plan.OsDiskSizeGB -lt [int]$minimumDiskSize) { throw "The image needs an OS disk of at least $minimumDiskSize GB." }
@@ -165,14 +179,14 @@ function Test-BuilderDeployment {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]$Plan,
-        [Parameter(Mandatory)][securestring]$AdminPassword,
+        [AllowNull()][securestring]$AdminPassword,
         [Parameter(Mandatory)]$Context
     )
-    Assert-BuilderTarget -Plan $Plan -Context $Context
     $parameters = New-BuildParameters -Plan $Plan -AdminPassword $AdminPassword
+    Assert-BuilderTarget -Plan $Plan -Context $Context
     $arguments = @{
         ResourceGroupName = $Plan.ResourceGroupName
-        TemplateFile = $script:TemplatePath
+        TemplateFile = Get-BuilderTemplatePath -Plan $Plan
         TemplateParameterObject = $parameters
         Mode = 'Incremental'
         DefaultProfile = $Context
@@ -208,18 +222,23 @@ function Test-BuilderDeployment {
 }
 
 function Read-BuilderPackageResult {
-    param([Parameter(Mandatory)]$RunCommandResult, [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$ExpectedIds)
+    param(
+        [Parameter(Mandatory)]$RunCommandResult,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$ExpectedIds,
+        [ValidateSet('Windows','Linux')][string]$OsType = 'Windows'
+    )
+    $guestLogPath = Get-BuilderGuestLogPath -OsType $OsType
     $messages = @((Get-BuilderValue $RunCommandResult 'Value' @()) | ForEach-Object { [string](Get-BuilderValue $_ 'Message' '') }) -join "`n"
     $markers = [regex]::Matches($messages, '(?m)^ASB_RESULT:([A-Za-z0-9+/=]+)\s*$')
     if ($markers.Count -ne 1) {
-        throw 'The VM exists, but application installation could not be verified. The guest result marker is missing or ambiguous. Inspect C:\ProgramData\AzureServerBuilder on the VM; do not assume success.'
+        throw "The VM exists, but application installation could not be verified. The guest result marker is missing or ambiguous. Inspect $guestLogPath on the VM; do not assume success."
     }
     try {
         $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($markers[0].Groups[1].Value))
         $result = ConvertFrom-Json -InputObject $json -ErrorAction Stop
     } catch { throw 'The VM exists, but its application installation result is invalid. Inspect the guest installation log.' }
     if ((Get-BuilderValue $result 'success') -isnot [bool] -or (Get-BuilderValue $result 'success') -ne $true) {
-        throw 'The VM was created, but one or more application packages failed. Inspect C:\ProgramData\AzureServerBuilder on the VM. Existing Azure resources have been retained for diagnosis.'
+        throw "The VM was created, but one or more application packages failed. Inspect $guestLogPath on the VM. Existing Azure resources have been retained for diagnosis."
     }
     $packages = @(Get-BuilderValue $result 'packages' @())
     if ((Get-BuilderValue $result 'rebootRequired') -isnot [bool] -or $packages.Count -ne $ExpectedIds.Count) {
@@ -237,21 +256,25 @@ function Invoke-BuilderDeployment {
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
     param(
         [Parameter(Mandatory)]$Plan,
-        [Parameter(Mandatory)][securestring]$AdminPassword,
+        [AllowNull()][securestring]$AdminPassword,
         [Parameter(Mandatory)]$Context,
         [Parameter(Mandatory)]$Catalog,
         [scriptblock]$Log = { param($Message) Write-Verbose $Message }
     )
     if (-not $PSCmdlet.ShouldProcess("$($Plan.SubscriptionId)/$($Plan.ResourceGroupName)/$($Plan.VmName)", 'Create an Azure VM, NIC, NSG and disk, then install selected packages')) { return }
     & $Log 'Checking the current Azure target and package hashes.' | Out-Null
+    $osType = Get-BuildOsType -Plan $Plan
+    $roles = @(Get-BuilderValue $Catalog 'Roles' @() | Where-Object { $_.id -eq $Plan.RoleId })
+    if ($roles.Count -ne 1) { throw 'The selected server role is missing or ambiguous in this catalog.' }
+    if ((Get-PackageOsType -Package $roles[0]) -ne $osType) { throw 'The selected server role is incompatible with the operating system in the build plan.' }
     # Prepare and hash-verify packages before any resource is created.
-    $expectedPackageIds = @(Resolve-BuildPackages -Catalog $Catalog -PackageIds @($Plan.PackageIds) | ForEach-Object Id)
-    $guestScript = New-PackageInstallScript -Catalog $Catalog -PackageIds @($Plan.PackageIds)
+    $expectedPackageIds = @(Resolve-BuildPackages -Catalog $Catalog -PackageIds @($Plan.PackageIds) -OsType $osType | ForEach-Object Id)
+    $guestScript = New-PackageInstallScript -Catalog $Catalog -PackageIds @($Plan.PackageIds) -OsType $osType
     $null = Test-BuilderDeployment -Plan $Plan -AdminPassword $AdminPassword -Context $Context
     $parameters = New-BuildParameters -Plan $Plan -AdminPassword $AdminPassword
     $deploymentName = 'asb-{0}-{1}' -f $Plan.VmName, [guid]::NewGuid().ToString('N').Substring(0,12)
     & $Log "Creating VM '$($Plan.VmName)' in '$($Plan.Location)'. Deployment: $deploymentName" | Out-Null
-    $deployment = New-AzResourceGroupDeployment -Name $deploymentName -ResourceGroupName $Plan.ResourceGroupName -TemplateFile $script:TemplatePath -TemplateParameterObject $parameters -Mode Incremental -DefaultProfile $Context -ErrorAction Stop
+    $deployment = New-AzResourceGroupDeployment -Name $deploymentName -ResourceGroupName $Plan.ResourceGroupName -TemplateFile (Get-BuilderTemplatePath -Plan $Plan) -TemplateParameterObject $parameters -Mode Incremental -DefaultProfile $Context -ErrorAction Stop
     if ($deployment.ProvisioningState -ne 'Succeeded') { throw "Azure deployment '$deploymentName' did not succeed. Inspect its deployment history; partial resources are retained." }
     $packageResult = [pscustomobject]@{ success = $true; rebootRequired = $false; packages = @() }
     if (@($Plan.PackageIds).Count -gt 0) {
@@ -265,9 +288,11 @@ function Invoke-BuilderDeployment {
             Start-Sleep -Seconds 10
         }
         if (-not $ready) { throw 'The VM was created but its guest agent was not ready after five minutes. Packages were not installed; inspect VM agent health and outbound connectivity.' }
-        & $Log 'Installing selected application packages. Guest logs are in C:\ProgramData\AzureServerBuilder.' | Out-Null
-        $runResult = Invoke-AzVMRunCommand -ResourceGroupName $Plan.ResourceGroupName -VMName $Plan.VmName -CommandId 'RunPowerShellScript' -ScriptString $guestScript -DefaultProfile $Context -ErrorAction Stop
-        $packageResult = Read-BuilderPackageResult -RunCommandResult $runResult -ExpectedIds $expectedPackageIds
+        $guestLogPath = Get-BuilderGuestLogPath -OsType $osType
+        $commandId = if ($osType -eq 'Linux') { 'RunShellScript' } else { 'RunPowerShellScript' }
+        & $Log "Installing selected application packages. Guest logs are in $guestLogPath." | Out-Null
+        $runResult = Invoke-AzVMRunCommand -ResourceGroupName $Plan.ResourceGroupName -VMName $Plan.VmName -CommandId $commandId -ScriptString $guestScript -DefaultProfile $Context -ErrorAction Stop
+        $packageResult = Read-BuilderPackageResult -RunCommandResult $runResult -ExpectedIds $expectedPackageIds -OsType $osType
     }
     & $Log 'VM deployment and selected package installation completed.' | Out-Null
     [pscustomobject]@{

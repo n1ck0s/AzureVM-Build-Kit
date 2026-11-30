@@ -30,7 +30,8 @@ $xmlReader = [Xml.XmlReader]::Create((Join-Path $PSScriptRoot 'UI\MainWindow.xam
 try { $script:window = [Windows.Markup.XamlReader]::Load($xmlReader) } finally { $xmlReader.Dispose() }
 $script:ui = @{}
 foreach ($name in @('ModeText','ConnectButton','DeviceLogin','ConnectionText','MainTabs','SubscriptionBox','LocationBox',
-    'ResourceGroupBox','SizeBox','SubnetBox','VmNameBox','ImageBox','AdminBox','PasswordInput','DiskTypeBox','DiskSizeBox',
+    'ResourceGroupBox','SizeBox','SubnetBox','VmNameBox','OperatingSystemBox','ImageBox','AdminBox','PasswordInput','DiskTypeBox','DiskSizeBox',
+    'PasswordPanel','SshPanel','SshKeyInput','LoadSshKeyButton','DiskSizeLabel',
     'EnvironmentBox','OwnerBox','CatalogButton','CatalogText','RoleBox','RoleDescription','PackagePanel','ReviewButton',
     'PreviewButton','ReviewText','ImportButton','ExportButton','DeployButton','LogText','StatusText','BusyBar')) {
     $script:ui[$name] = $script:window.FindName($name)
@@ -45,7 +46,8 @@ function Update-Buttons {
     $busy = $null -ne $script:worker
     foreach ($name in 'ConnectButton','CatalogButton','ReviewButton','ImportButton','ExportButton',
         'SubscriptionBox','ResourceGroupBox','LocationBox','SizeBox','SubnetBox','RoleBox','PackagePanel',
-        'VmNameBox','ImageBox','AdminBox','PasswordInput','DiskTypeBox','DiskSizeBox','EnvironmentBox','OwnerBox','DeviceLogin') {
+        'VmNameBox','OperatingSystemBox','ImageBox','AdminBox','PasswordInput','SshKeyInput','LoadSshKeyButton',
+        'DiskTypeBox','DiskSizeBox','EnvironmentBox','OwnerBox','DeviceLogin') {
         $script:ui[$name].IsEnabled = -not $busy
     }
     $script:ui.ConnectButton.IsEnabled = -not $busy -and -not $script:demoMode
@@ -124,6 +126,39 @@ function Set-Items([string]$Control, $Items, [string]$Property = '', [string]$Va
         }
     } elseif ($script:ui[$Control].Items.Count -gt 0) { $script:ui[$Control].SelectedIndex = 0 }
 }
+function Get-UiOsType {
+    if ($script:ui.OperatingSystemBox.SelectedItem) { return [string]$script:ui.OperatingSystemBox.SelectedItem.Id }
+    return 'Windows'
+}
+function Get-UiImages([string]$OsType) {
+    if ($OsType -eq 'Linux') {
+        [pscustomobject]@{ Name='Ubuntu Server 24.04 LTS (x64 Gen2)'; Offer='ubuntu-24_04-lts'; Sku='server' }
+        [pscustomobject]@{ Name='Ubuntu Server 26.04 LTS (x64 Gen2)'; Offer='ubuntu-26_04-lts'; Sku='server' }
+    } else {
+        [pscustomobject]@{ Name='Windows Server 2022 Datacenter (Gen2)'; Offer='WindowsServer'; Sku='2022-datacenter-g2' }
+        [pscustomobject]@{ Name='Windows Server 2025 Datacenter (Gen2)'; Offer='WindowsServer'; Sku='2025-datacenter-g2' }
+    }
+}
+function Update-OperatingSystemUi {
+    $wasLoading = $script:loading
+    $script:loading = $true
+    try {
+        $osType = Get-UiOsType
+        $linux = $osType -eq 'Linux'
+        Set-Items 'ImageBox' @(Get-UiImages $osType)
+        $script:ui.PasswordPanel.Visibility = if ($linux) { 'Collapsed' } else { 'Visible' }
+        $script:ui.SshPanel.Visibility = if ($linux) { 'Visible' } else { 'Collapsed' }
+        $script:ui.PasswordInput.Clear()
+        $script:ui.SshKeyInput.Clear()
+        $script:ui.DiskSizeLabel.Text = if ($linux) { 'OS disk size (GiB, minimum 30)' } else { 'OS disk size (GiB, minimum 127)' }
+        $currentSize = 0
+        if ([int]::TryParse($script:ui.DiskSizeBox.Text, [ref]$currentSize)) {
+            if ($linux -and $currentSize -eq 127) { $script:ui.DiskSizeBox.Text = '30' }
+            if (-not $linux -and $currentSize -lt 127) { $script:ui.DiskSizeBox.Text = '127' }
+        }
+        Show-Catalogue
+    } finally { $script:loading = $wasLoading; Clear-Preview }
+}
 function Update-PackageSelection {
     $role = $script:ui.RoleBox.SelectedItem
     if (-not $role) { return }
@@ -132,10 +167,11 @@ function Update-PackageSelection {
     Clear-Preview
 }
 function Show-Catalogue {
+    $osType = Get-UiOsType
     $script:ui.CatalogText.Text = $script:catalog.CatalogPath
     $script:ui.PackagePanel.Children.Clear()
     $script:packageChecks = @{}
-    foreach ($package in $script:catalog.Packages) {
+    foreach ($package in @($script:catalog.Packages | Where-Object { (Get-PackageOsType -Package $_) -eq $osType })) {
         $check = [Windows.Controls.CheckBox]::new()
         $check.Margin = '0,0,0,15'
         $check.IsEnabled = [bool]$package.enabled
@@ -157,7 +193,8 @@ function Show-Catalogue {
         $script:packageChecks[$package.id] = $check
         [void]$script:ui.PackagePanel.Children.Add($check)
     }
-    Set-Items 'RoleBox' $script:catalog.Roles
+    Set-Items 'RoleBox' @($script:catalog.Roles | Where-Object { (Get-PackageOsType -Package $_) -eq $osType })
+    $script:ui.RoleDescription.Text = if ($script:ui.RoleBox.Items.Count -eq 0) { "The selected catalogue has no $osType server functions. Open a compatible catalogue." } else { '' }
     Update-PackageSelection
 }
 function Get-UiPlan {
@@ -167,22 +204,26 @@ function Get-UiPlan {
     $subnet = $script:ui.SubnetBox.SelectedItem
     $group = $script:ui.ResourceGroupBox.SelectedItem
     $role = $script:ui.RoleBox.SelectedItem
-    if (-not ($sub -and $location -and $size -and $subnet -and $group -and $role)) {
-        throw 'Select a subscription, resource group, region, size, subnet and server function first.'
+    $image = $script:ui.ImageBox.SelectedItem
+    $osType = Get-UiOsType
+    if (-not ($sub -and $location -and $size -and $subnet -and $group -and $role -and $image)) {
+        throw 'Select a subscription, resource group, region, size, subnet, server image and server function first.'
     }
+    if ((Get-PackageOsType -Package $role) -ne $osType) { throw 'The selected server function does not support this operating system.' }
     $diskSize = 0
     if (-not [int]::TryParse($script:ui.DiskSizeBox.Text, [ref]$diskSize)) { throw 'OS disk size must be a whole number of GiB.' }
     $selected = @($script:packageChecks.Keys | Where-Object { $script:packageChecks[$_].IsChecked } | Sort-Object)
-    $resolved = @(Resolve-BuildPackages -Catalog $script:catalog -PackageIds $selected)
+    $resolved = @(Resolve-BuildPackages -Catalog $script:catalog -PackageIds $selected -OsType $osType)
     $tags = [ordered]@{}
     foreach ($key in @($script:additionalTags.Keys | Sort-Object)) { $tags[$key] = $script:additionalTags[$key] }
     $tags.Environment = $script:ui.EnvironmentBox.Text.Trim()
     $tags.Owner = $script:ui.OwnerBox.Text.Trim()
     $plan = [ordered]@{
-        SchemaVersion=1; SubscriptionId=[string]$sub.Id; TenantId=[string]$sub.TenantId
+        SchemaVersion=2; OsType=$osType; SubscriptionId=[string]$sub.Id; TenantId=[string]$sub.TenantId
         ResourceGroupName=[string]$group.ResourceGroupName; Location=[string]$location.Location
         VmName=$script:ui.VmNameBox.Text.Trim(); VmSize=[string]$size.Name
-        ImageSku=[string]$script:ui.ImageBox.SelectedItem; AdminUsername=$script:ui.AdminBox.Text.Trim()
+        ImageOffer=[string]$image.Offer; ImageSku=[string]$image.Sku; AdminUsername=$script:ui.AdminBox.Text.Trim()
+        SshPublicKey=$(if ($osType -eq 'Linux') { $script:ui.SshKeyInput.Text.Trim() } else { '' })
         SubnetId=[string]$subnet.Id; OsDiskType=[string]$script:ui.DiskTypeBox.SelectedItem; OsDiskSizeGB=$diskSize
         RoleId=[string]$role.id; PackageIds=@($resolved | ForEach-Object { $_.id })
         Tags=$tags
@@ -192,15 +233,17 @@ function Get-UiPlan {
     if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
     return $plan
 }
-function Get-PreviewPassword {
+function Get-PreviewPassword($Plan) {
+    if ((Get-BuildOsType -Plan $Plan) -eq 'Linux') { return $null }
     $password = $script:ui.PasswordInput.SecurePassword.Copy()
     if ($password.Length -lt 12) { $password.Dispose(); throw 'Enter an administrator password of at least 12 characters. Azure also checks complexity.' }
     return $password
 }
 function Get-PlanReview($Plan) {
-    $packages = @(Resolve-BuildPackages -Catalog $script:catalog -PackageIds $Plan.PackageIds)
+    $packages = @(Resolve-BuildPackages -Catalog $script:catalog -PackageIds $Plan.PackageIds -OsType (Get-BuildOsType -Plan $Plan))
     $inventory = if ($packages.Count) { ($packages | ForEach-Object { "  $($_.name) $($_.version) [$($_.id)]" }) -join "`n" } else { '  No application packages selected.' }
-    return "BUILD PLAN`n$($Plan.VmName) | $($Plan.Location) | $($Plan.VmSize)`n`nAPPLICATION ORDER`n$inventory`n`nCONFIGURATION (no credentials)`n$($Plan | ConvertTo-Json -Depth 12)"
+    $image = Get-BuildImageReference -Plan $Plan
+    return "BUILD PLAN`n$($Plan.VmName) | $($Plan.Location) | $($Plan.VmSize)`nIMAGE: $($image.Publisher):$($image.Offer):$($image.Sku):$($image.Version)`n`nAPPLICATION ORDER`n$inventory`n`nCONFIGURATION (no passwords or private keys)`n$($Plan | ConvertTo-Json -Depth 12)"
 }
 function Get-RegionData {
     if ($script:loading -or $script:demoMode) { return }
@@ -267,6 +310,26 @@ $script:ui.SubscriptionBox.Add_SelectionChanged({
     } catch { $script:loading = $false; Show-Failure $_ }
 })
 $script:ui.LocationBox.Add_SelectionChanged({ try { Get-RegionData } catch { Show-Failure $_ } })
+$script:ui.OperatingSystemBox.Add_SelectionChanged({
+    if (-not $script:loading) {
+        try { Update-OperatingSystemUi } catch { Show-Failure $_ }
+    }
+})
+$script:ui.LoadSshKeyButton.Add_Click({
+    try {
+        $dialog = [Microsoft.Win32.OpenFileDialog]::new()
+        $dialog.Filter = 'SSH public key (*.pub)|*.pub'
+        if ($dialog.ShowDialog($script:window)) {
+            $file = Get-Item -LiteralPath $dialog.FileName
+            if ($file.Length -gt 16KB) { throw 'Choose an SSH public key file smaller than 16 KB.' }
+            $key = [IO.File]::ReadAllText($file.FullName).Trim()
+            if ($key -notmatch '^(ssh-rsa|ssh-ed25519)[ \t]+' -or $key -match '[\r\n]' -or $key -match 'PRIVATE KEY') {
+                throw 'Choose a single-line RSA or ED25519 public key (.pub), never a private key.'
+            }
+            $script:ui.SshKeyInput.Text = $key
+        }
+    } catch { Show-Failure $_ }
+})
 $script:ui.RoleBox.Add_SelectionChanged({ if (-not $script:loading) { Update-PackageSelection } })
 $script:ui.CatalogButton.Add_Click({
     try {
@@ -292,21 +355,27 @@ $script:ui.ExportButton.Add_Click({
         $dialog.FileName = "$($plan.VmName).json"
         if ($dialog.ShowDialog($script:window)) {
             Export-BuildPlan -Plan $plan -Path $dialog.FileName
-            Add-Activity "Exported credential-free plan: $($dialog.FileName)"
+            Add-Activity "Exported plan without passwords or private keys: $($dialog.FileName)"
         }
     } catch { Show-Failure $_ }
 })
 function Apply-ImportedPlan($Plan, $Inventory) {
     $script:loading = $true
     try {
+        $osType = Get-BuildOsType -Plan $Plan
+        Set-Items 'OperatingSystemBox' $script:ui.OperatingSystemBox.ItemsSource 'Id' $osType
+        Update-OperatingSystemUi
         Set-Items 'LocationBox' $script:ui.LocationBox.ItemsSource 'Location' $Plan.Location
         Set-Items 'ResourceGroupBox' $script:ui.ResourceGroupBox.ItemsSource 'ResourceGroupName' $Plan.ResourceGroupName
         Set-Items 'SizeBox' $Inventory.Sizes 'Name' $Plan.VmSize
         Set-Items 'SubnetBox' $Inventory.Subnets 'Id' $Plan.SubnetId
-        Set-Items 'RoleBox' $script:catalog.Roles 'id' $Plan.RoleId
+        Set-Items 'RoleBox' @($script:catalog.Roles | Where-Object { (Get-PackageOsType -Package $_) -eq $osType }) 'id' $Plan.RoleId
         $script:ui.VmNameBox.Text = $Plan.VmName
         $script:ui.AdminBox.Text = $Plan.AdminUsername
-        $script:ui.ImageBox.SelectedItem = $Plan.ImageSku
+        if ($osType -eq 'Linux') {
+            Set-Items 'ImageBox' @(Get-UiImages $osType) 'Offer' $Plan.ImageOffer
+            $script:ui.SshKeyInput.Text = $Plan.SshPublicKey
+        } else { Set-Items 'ImageBox' @(Get-UiImages $osType) 'Sku' $Plan.ImageSku }
         $script:ui.DiskTypeBox.SelectedItem = $Plan.OsDiskType
         $script:ui.DiskSizeBox.Text = [string]$Plan.OsDiskSizeGB
         $script:ui.EnvironmentBox.Text = $Plan.Tags.Environment
@@ -320,7 +389,7 @@ function Apply-ImportedPlan($Plan, $Inventory) {
         foreach ($id in $script:packageChecks.Keys) { $script:packageChecks[$id].IsChecked = $id -in $Plan.PackageIds }
         $script:ui.RoleDescription.Text = $script:ui.RoleBox.SelectedItem.description
         $script:ui.ReviewText.Text = Get-PlanReview (Get-UiPlan)
-        Add-Activity 'Imported build plan. Re-enter the password and run Azure preview.'
+        Add-Activity $(if ($osType -eq 'Linux') { 'Imported Ubuntu plan and SSH public key. Run Azure preview before deployment.' } else { 'Imported Windows plan. Re-enter the password and run Azure preview.' })
     } finally { $script:loading = $false; Clear-Preview }
 }
 $script:ui.ImportButton.Add_Click({
@@ -333,8 +402,9 @@ $script:ui.ImportButton.Add_Click({
         if (-not $sub -or $sub.Id -ne $plan.SubscriptionId -or $sub.TenantId -ne $plan.TenantId) {
             throw 'Connect and select the subscription and tenant specified in this plan before importing.'
         }
-        [void]@(Resolve-BuildPackages -Catalog $script:catalog -PackageIds $plan.PackageIds)
-        if (-not @($script:catalog.Roles | Where-Object id -eq $plan.RoleId).Count) { throw 'The plan server function is not in the selected catalogue.' }
+        $osType = Get-BuildOsType -Plan $plan
+        [void]@(Resolve-BuildPackages -Catalog $script:catalog -PackageIds $plan.PackageIds -OsType $osType)
+        if (-not @($script:catalog.Roles | Where-Object { $_.id -eq $plan.RoleId -and (Get-PackageOsType -Package $_) -eq $osType }).Count) { throw 'The plan server function is missing or incompatible with its operating system.' }
         if ($script:demoMode) {
             Apply-ImportedPlan $plan @{ Sizes=$script:ui.SizeBox.ItemsSource; Subnets=$script:ui.SubnetBox.ItemsSource }
         } else {
@@ -351,7 +421,7 @@ $script:ui.PreviewButton.Add_Click({
     try {
         Clear-Preview
         $plan = Get-UiPlan
-        $password = Get-PreviewPassword
+        $password = Get-PreviewPassword $plan
         $script:ui.ReviewText.Text = Get-PlanReview $plan
         Start-BuilderTask 'Validating deployment and requesting Azure What-If' {
             param($Data)
@@ -379,7 +449,7 @@ $script:ui.DeployButton.Add_Click({
             "Create $($plan.VmName) in $($plan.ResourceGroupName), $($plan.Location), subscription $($plan.SubscriptionId)?`n`nThis creates billable resources and executes the reviewed application packages.",
             'Deploy reviewed build', 'YesNo', 'Question', 'No')
         if ($answer -ne 'Yes') { return }
-        $password = Get-PreviewPassword
+        $password = Get-PreviewPassword $plan
         Clear-Preview
         $script:ui.MainTabs.SelectedIndex = 3
         Start-BuilderTask 'Deploying server and applications; keep this window open' {
@@ -395,7 +465,7 @@ $script:ui.DeployButton.Add_Click({
         }
     } catch { Show-Failure $_ }
 })
-foreach ($name in 'VmNameBox','AdminBox','DiskSizeBox','EnvironmentBox','OwnerBox') {
+foreach ($name in 'VmNameBox','AdminBox','SshKeyInput','DiskSizeBox','EnvironmentBox','OwnerBox') {
     $script:ui[$name].Add_TextChanged({ Clear-Preview })
 }
 foreach ($name in 'ResourceGroupBox','SizeBox','SubnetBox','ImageBox','DiskTypeBox') {
@@ -410,9 +480,9 @@ $script:window.Add_Closing({
     }
 })
 
-Set-Items 'ImageBox' @('2022-datacenter-g2','2025-datacenter-g2')
+Set-Items 'OperatingSystemBox' @([pscustomobject]@{ Id='Windows'; Name='Windows Server' }, [pscustomobject]@{ Id='Linux'; Name='Ubuntu Server LTS' })
 Set-Items 'DiskTypeBox' @('StandardSSD_LRS','Premium_LRS')
-Show-Catalogue
+Update-OperatingSystemUi
 if ($Demo) {
     $subscriptionId = '11111111-1111-4111-8111-111111111111'
     Set-Items 'SubscriptionBox' @([pscustomobject]@{ Name='Demo subscription (offline)'; Id=$subscriptionId; TenantId='22222222-2222-4222-8222-222222222222' })
@@ -431,14 +501,63 @@ if ($SmokeTest) {
     if (-not $Demo) { throw 'Use -Demo with -SmokeTest to verify without Azure.' }
     $plan = Get-UiPlan
     $script:ui.ReviewText.Text = Get-PlanReview $plan
-    # Exercise actual role selection events and verify dependencies reach the plan.
-    foreach ($role in $script:catalog.Roles) {
-        $script:ui.RoleBox.SelectedItem = $role
-        $rolePlan = Get-UiPlan
-        foreach ($packageId in $role.packageIds) {
-            if ($packageId -notin $rolePlan.PackageIds) { throw "Role selection did not include $packageId." }
+    # Exercise both OS selectors, authentication controls and actual role-selection events.
+    $keyBytes = [byte[]](0,0,0,11) + [Text.Encoding]::ASCII.GetBytes('ssh-ed25519') + [byte[]](0,0,0,32) + [byte[]](1..32)
+    $demoPublicKey = 'ssh-ed25519 ' + [Convert]::ToBase64String($keyBytes) + ' asb-demo-only'
+    $linuxPlan = $null
+    foreach ($osType in 'Windows','Linux') {
+        Set-Items 'OperatingSystemBox' $script:ui.OperatingSystemBox.ItemsSource 'Id' $osType
+        if ($osType -eq 'Linux') {
+            if ($script:ui.PasswordPanel.Visibility -ne 'Collapsed' -or $script:ui.SshPanel.Visibility -ne 'Visible') { throw 'Ubuntu must display public-key authentication only.' }
+            $caught = $false
+            try { [void](Get-UiPlan) } catch { $caught = $true }
+            if (-not $caught) { throw 'Ubuntu must reject an empty SSH public key.' }
+            $script:ui.SshKeyInput.Text = '-----BEGIN OPENSSH PRIVATE KEY-----'
+            $caught = $false
+            try { [void](Get-UiPlan) } catch { $caught = $true }
+            if (-not $caught) { throw 'Ubuntu must reject private key text.' }
+            $script:ui.SshKeyInput.Text = $demoPublicKey
+            if ($script:ui.PasswordInput.SecurePassword.Length -ne 0) { throw 'Switching to Ubuntu must clear the Windows password.' }
+        } elseif ($script:ui.SshPanel.Visibility -ne 'Collapsed') { throw 'Windows must hide SSH-key controls.' }
+        foreach ($role in @($script:ui.RoleBox.Items)) {
+            if ((Get-PackageOsType -Package $role) -ne $osType) { throw 'Incompatible role was displayed.' }
+            $script:ui.RoleBox.SelectedItem = $role
+            $rolePlan = Get-UiPlan
+            foreach ($packageId in $role.packageIds) {
+                if ($packageId -notin $rolePlan.PackageIds) { throw "Role selection did not include $packageId." }
+            }
+            foreach ($package in @(Resolve-BuildPackages -Catalog $script:catalog -PackageIds $rolePlan.PackageIds -OsType $osType)) {
+                if ((Get-PackageOsType -Package $package) -ne $osType) { throw 'Incompatible package entered a build.' }
+            }
+            if ($osType -eq 'Linux' -and @($role.packageIds).Count -gt 0) { $linuxPlan = $rolePlan }
         }
+        if ($osType -eq 'Linux') {
+            foreach ($ubuntuImage in @($script:ui.ImageBox.Items)) {
+                $script:previewJson = 'previous-preview'
+                $script:ui.ImageBox.SelectedItem = $ubuntuImage
+                $imagePlan = Get-UiPlan
+                if ($imagePlan.ImageOffer -ne $ubuntuImage.Offer -or $imagePlan.ImageSku -ne 'server') { throw 'Ubuntu image selection did not reach the build plan.' }
+                $parameters = New-BuildParameters -Plan $imagePlan
+                if ($parameters.ContainsKey('adminPassword') -or $parameters.sshPublicKey -ne $demoPublicKey) { throw 'Ubuntu parameters must contain a public key and no password.' }
+                if ($null -ne (Get-PreviewPassword $imagePlan)) { throw 'Ubuntu preview must not require a password.' }
+            }
+        } else { $script:ui.PasswordInput.Password = 'OfflineGuiTestOnly!9287' }
     }
+    if ($null -eq $linuxPlan) { throw 'Expected an Ubuntu application role in the bundled catalogue.' }
+    $inventory = @{ Sizes=$script:ui.SizeBox.ItemsSource; Subnets=$script:ui.SubnetBox.ItemsSource }
+    Apply-ImportedPlan $linuxPlan $inventory
+    $importedLinux = Get-UiPlan
+    if ($importedLinux.OsType -ne 'Linux' -or $importedLinux.SshPublicKey -ne $demoPublicKey -or ($importedLinux.PackageIds -join ',') -ne ($linuxPlan.PackageIds -join ',')) {
+        throw 'Ubuntu plan import must restore OS, SSH public key and package selection.'
+    }
+    # Importing a legacy Windows recipe also switches the UI back correctly.
+    $legacyPlan = [ordered]@{}
+    foreach ($key in $plan.Keys) {
+        if ($key -notin @('OsType','ImageOffer','SshPublicKey')) { $legacyPlan[$key] = $plan[$key] }
+    }
+    $legacyPlan.SchemaVersion = 1
+    Apply-ImportedPlan $legacyPlan $inventory
+    if ((Get-UiPlan).OsType -ne 'Windows' -or $script:ui.SshKeyInput.Text) { throw 'Legacy Windows imports must restore Windows and clear SSH input.' }
     $script:ui.RoleBox.SelectedIndex = 0
     # A changed field must invalidate the previous Azure preview.
     $script:previewJson = 'previous-preview'
@@ -473,15 +592,23 @@ if ($SmokeTest) {
     if ($ScreenshotPath) {
         $target = [IO.Path]::GetFullPath($ScreenshotPath)
         [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target)) | Out-Null
-        $bitmap = [Windows.Media.Imaging.RenderTargetBitmap]::new([int]$script:window.ActualWidth, [int]$script:window.ActualHeight, 96, 96, [Windows.Media.PixelFormats]::Pbgra32)
-        $bitmap.Render($script:window)
-        $encoder = [Windows.Media.Imaging.PngBitmapEncoder]::new()
-        $encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bitmap))
-        $file = [IO.File]::Create($target)
-        try { $encoder.Save($file) } finally { $file.Dispose() }
+        foreach ($captureOs in 'Windows','Linux') {
+            $capturePath = $target
+            if ($captureOs -eq 'Linux') {
+                Apply-ImportedPlan $linuxPlan $inventory
+                $capturePath = Join-Path ([IO.Path]::GetDirectoryName($target)) ([IO.Path]::GetFileNameWithoutExtension($target) + '-ubuntu.png')
+            }
+            $script:window.UpdateLayout()
+            $bitmap = [Windows.Media.Imaging.RenderTargetBitmap]::new([int]$script:window.ActualWidth, [int]$script:window.ActualHeight, 96, 96, [Windows.Media.PixelFormats]::Pbgra32)
+            $bitmap.Render($script:window)
+            $encoder = [Windows.Media.Imaging.PngBitmapEncoder]::new()
+            $encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bitmap))
+            $file = [IO.File]::Create($capturePath)
+            try { $encoder.Save($file) } finally { $file.Dispose() }
+        }
     }
     $script:window.Close()
-    Write-Output 'PASS: WPF controls, demo plan, roles, import, preview invalidation, deployment guard and asynchronous worker.'
+    Write-Output 'PASS: Windows/Ubuntu WPF controls, images, authentication, OS-filtered roles, legacy/Linux imports, preview invalidation, deployment guard and asynchronous worker.'
 } else {
     $script:timer.Start()
     try { [void]$script:window.ShowDialog() } finally { $script:timer.Stop() }

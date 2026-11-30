@@ -24,7 +24,7 @@
           <TextBlock Text="03   Review build" Foreground="White" Margin="0,0,0,20"/>
           <TextBlock Text="04   Deployment log" Foreground="White" Margin="0,0,0,34"/>
           <Border Background="#1D3852" Padding="12" CornerRadius="6">
-            <TextBlock Text="Windows Server&#10;Private network&#10;Versioned packages" Foreground="#DCE7F3" LineHeight="24"/>
+            <TextBlock Text="Windows + Ubuntu&#10;Private network&#10;Versioned packages" Foreground="#DCE7F3" LineHeight="24"/>
           </Border>
         </StackPanel>
         <StackPanel VerticalAlignment="Bottom">
@@ -59,15 +59,21 @@
             <TextBlock Text="Existing subnet in this region" Style="{StaticResource Label}"/><ComboBox x:Name="SubnetBox" DisplayMemberPath="DisplayName"/>
             <TextBlock Text="Server configuration" Style="{StaticResource Section}"/>
             <Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
-              <StackPanel><TextBlock Text="Server name (1–15 characters)" Style="{StaticResource Label}"/><TextBox x:Name="VmNameBox" Text="srv-app-01" MaxLength="15"/>
-                <TextBlock Text="Windows Server image" Style="{StaticResource Label}"/><ComboBox x:Name="ImageBox"/>
+              <StackPanel><TextBlock Text="Operating system" Style="{StaticResource Label}"/><ComboBox x:Name="OperatingSystemBox" DisplayMemberPath="Name"/>
+                <TextBlock Text="Server name (1–15 characters)" Style="{StaticResource Label}"/><TextBox x:Name="VmNameBox" Text="srv-app-01" MaxLength="15"/>
                 <TextBlock Text="OS disk type" Style="{StaticResource Label}"/><ComboBox x:Name="DiskTypeBox"/>
                 <TextBlock Text="Environment tag" Style="{StaticResource Label}"/><TextBox x:Name="EnvironmentBox" Text="Development"/></StackPanel>
-              <StackPanel Grid.Column="1"><TextBlock Text="Local administrator" Style="{StaticResource Label}"/><TextBox x:Name="AdminBox" Text="buildadmin"/>
-                <TextBlock Text="Administrator password (never exported)" Style="{StaticResource Label}"/><PasswordBox x:Name="PasswordInput"/>
-                <TextBlock Text="OS disk size (GiB, minimum 127)" Style="{StaticResource Label}"/><TextBox x:Name="DiskSizeBox" Text="127"/>
+              <StackPanel Grid.Column="1"><TextBlock Text="Server image" Style="{StaticResource Label}"/><ComboBox x:Name="ImageBox" DisplayMemberPath="Name"/>
+                <TextBlock Text="Local administrator" Style="{StaticResource Label}"/><TextBox x:Name="AdminBox" Text="buildadmin"/>
+                <TextBlock x:Name="DiskSizeLabel" Text="OS disk size (GiB, minimum 127)" Style="{StaticResource Label}"/><TextBox x:Name="DiskSizeBox" Text="127"/>
                 <TextBlock Text="Owner tag" Style="{StaticResource Label}"/><TextBox x:Name="OwnerBox"/></StackPanel>
             </Grid>
+            <StackPanel x:Name="PasswordPanel"><TextBlock Text="Administrator password (never exported)" Style="{StaticResource Label}"/><PasswordBox x:Name="PasswordInput"/></StackPanel>
+            <StackPanel x:Name="SshPanel" Visibility="Collapsed">
+              <DockPanel Margin="0,0,16,0"><Button x:Name="LoadSshKeyButton" Content="Load .pub file…" DockPanel.Dock="Right" Margin="0"/><TextBlock Text="SSH public key" Style="{StaticResource Label}" VerticalAlignment="Center"/></DockPanel>
+              <TextBox x:Name="SshKeyInput" MinHeight="55" MaxHeight="80" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="11"/>
+              <TextBlock Text="Paste an RSA (2048+ bit) or ED25519 public key. Keep the private key on your computer. SSH password login is disabled." TextWrapping="Wrap" Foreground="#64748B" Margin="0,0,16,12"/>
+            </StackPanel>
             <TextBlock Text="The VM has no public IP. Use your existing Bastion, VPN or private access path. The subnet must provide outbound connectivity for Azure Run Command and package downloads." Foreground="#64748B" TextWrapping="Wrap" Margin="0,4,16,6"/>
           </StackPanel></ScrollViewer>
         </TabItem>
@@ -76,7 +82,7 @@
             <DockPanel><Button x:Name="CatalogButton" Content="Open catalogue…" DockPanel.Dock="Right"/><StackPanel><TextBlock Text="Application repository" Style="{StaticResource Label}"/><TextBlock x:Name="CatalogText" Foreground="#64748B" TextWrapping="Wrap" MaxWidth="540" Margin="0,6,12,14"/></StackPanel></DockPanel>
             <StackPanel Grid.Row="1"><TextBlock Text="Server function" Style="{StaticResource Label}"/><ComboBox x:Name="RoleBox" DisplayMemberPath="name"/></StackPanel>
             <TextBlock Grid.Row="2" x:Name="RoleDescription" TextWrapping="Wrap" Foreground="#64748B" Margin="0,0,0,16"/>
-            <TextBlock Grid.Row="3" Text="Applications and Windows roles" Style="{StaticResource Section}"/>
+            <TextBlock Grid.Row="3" Text="Applications for the selected operating system" Style="{StaticResource Section}"/>
             <ScrollViewer Grid.Row="4" VerticalScrollBarVisibility="Auto"><StackPanel x:Name="PackagePanel"/></ScrollViewer>
           </Grid>
         </TabItem>

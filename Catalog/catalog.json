@@ -30,6 +30,30 @@
       "sha256": "D22F9AEE4C296231B470204F19B9B0FECEF48700AA61694D5707DBE31921DE89",
       "dependsOn": [],
       "enabled": true
+    },
+    {
+      "id": "ubuntu-base-tools",
+      "name": "Ubuntu base tools (curl)",
+      "description": "Installs curl from the configured Ubuntu repositories if missing; existing versions are retained.",
+      "version": "1.0.0",
+      "script": "Scripts/Install-UbuntuBaseTools.sh",
+      "sha256": "BF44B99AEC2613E13D04C59F1EE7D483B8965A3B87A851B01FECED0B3846FC5E",
+      "dependsOn": [],
+      "enabled": true,
+      "osType": "Linux"
+    },
+    {
+      "id": "nginx",
+      "name": "Nginx web server",
+      "description": "Installs distribution-provided Nginx if missing and enables its service. Sites, TLS, and network access require separate configuration.",
+      "version": "1.0.0",
+      "script": "Scripts/Install-Nginx.sh",
+      "sha256": "A77645EE3E5B9A92015C1244A066937E1BDB8F4A49422F6843D2A7CD75583A4D",
+      "dependsOn": [
+        "ubuntu-base-tools"
+      ],
+      "enabled": true,
+      "osType": "Linux"
     }
   ],
   "roles": [
@@ -60,6 +84,29 @@
       "name": "Custom build",
       "description": "Select the reviewed packages required for this server.",
       "packageIds": []
+    },
+    {
+      "id": "ubuntu-general",
+      "name": "Ubuntu general purpose",
+      "description": "Ubuntu without additional application packages.",
+      "packageIds": [],
+      "osType": "Linux"
+    },
+    {
+      "id": "ubuntu-web",
+      "name": "Ubuntu web server",
+      "description": "Ubuntu with Nginx and curl tools; customize websites and TLS separately.",
+      "packageIds": [
+        "nginx"
+      ],
+      "osType": "Linux"
+    },
+    {
+      "id": "ubuntu-custom",
+      "name": "Ubuntu custom build",
+      "description": "Select the reviewed Linux packages required for this server.",
+      "packageIds": [],
+      "osType": "Linux"
     }
   ]
 }

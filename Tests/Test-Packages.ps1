@@ -58,11 +58,17 @@ $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('AsbPackages-' + [guid]::NewGu
 New-Item -ItemType Directory -Path $testRoot | Out-Null
 try {
     $bundled = Import-PackageCatalog -CatalogPath (Join-Path $project 'Catalog')
-    Assert-True ($bundled.Packages.Count -eq 3) 'Three bundled feature packages load with verified hashes'
-    Assert-True ($bundled.Roles.Count -eq 4) 'Four role presets load'
+    Assert-True ($bundled.Packages.Count -eq 5) 'Five bundled Windows/Linux packages load with verified hashes'
+    Assert-True ($bundled.Roles.Count -eq 7) 'Seven Windows/Linux role presets load'
+    Assert-True ((Get-PackageOsType $bundled.Packages[0]) -eq 'Windows') 'Old package manifests default to Windows'
+    Assert-True ((Get-PackageOsType @{osType='Linux'}) -eq 'Linux') 'OS metadata helper accepts dictionary objects'
+    Assert-Throws { Get-PackageOsType ([pscustomobject]@{osType='Plan9'}) } 'Invalid osType' 'Unknown package operating systems are rejected'
+    Assert-True ((@(Resolve-BuildPackages $bundled @('nginx') -OsType Linux).id -join ',') -eq 'ubuntu-base-tools,nginx') 'Ubuntu packages resolve compatible dependencies'
+    Assert-Throws { Resolve-BuildPackages $bundled @('nginx') } 'not compatible' 'Default Windows resolution rejects Linux packages'
+    Assert-Throws { Resolve-BuildPackages $bundled @('iis') -OsType Linux } 'not compatible' 'Linux resolution rejects Windows packages'
     Assert-True (@(Resolve-BuildPackages -Catalog $bundled -PackageIds @()).Count -eq 0) 'An empty package selection is valid'
     Assert-Throws { Resolve-BuildPackages -Catalog $bundled -PackageIds @('missing') } 'Unknown package' 'Unknown selections are rejected'
-    foreach ($package in $bundled.Packages) {
+    foreach ($package in @($bundled.Packages | Where-Object { (Get-PackageOsType $_) -eq 'Windows' })) {
         $path = Join-Path $bundled.RootPath $package.script
         $mock = Invoke-MockedFeaturePackage $path $true 'No'
         Assert-True ($mock.InstallCalls -eq 0 -and -not $mock.Result.RebootRequired) ('Installed feature is idempotent: ' + $package.id)
@@ -111,6 +117,40 @@ try {
     Write-TestCatalog $catalogPath @($base,$dependent)
     Assert-Throws { Import-PackageCatalog $catalogPath } 'disabled package' 'Enabled packages cannot require disabled dependencies'
     $base.enabled = $true
+
+    $linuxFile = Join-Path $testRoot 'linux-test.sh'
+    [IO.File]::WriteAllText($linuxFile, "#!/bin/bash`nprintf '%s\n' 'ASB_PACKAGE_RESULT:{`"rebootRequired`":false,`"message`":`"test`"}'`n", [Text.UTF8Encoding]::new($false))
+    $linuxPackage = [pscustomobject]@{ id='linux-test'; name='Linux test'; description='Offline'; version='1.0.0'; script='linux-test.sh'; sha256=(Get-FileHash $linuxFile).Hash; dependsOn=@(); enabled=$true; osType='Linux' }
+    $base.dependsOn = @('linux-test')
+    Write-TestCatalog $catalogPath @($base,$linuxPackage)
+    Assert-Throws { Import-PackageCatalog $catalogPath } 'cross-OS dependency' 'Cross-OS dependency references are rejected'
+    $base.dependsOn = @()
+    Write-TestCatalog $catalogPath @($base,$linuxPackage) @([pscustomobject]@{id='bad-role';name='Bad';description='Cross OS';packageIds=@('linux-test')})
+    Assert-Throws { Import-PackageCatalog $catalogPath } 'cross-OS package' 'Legacy Windows roles cannot select Linux packages'
+    $linuxPackage.script = 'base.ps1'
+    $linuxPackage.sha256 = $base.sha256
+    Write-TestCatalog $catalogPath @($linuxPackage)
+    Assert-Throws { Import-PackageCatalog $catalogPath } 'relative .sh' 'Linux packages must use shell script extensions'
+    $linuxPackage.script = 'linux-test.sh'
+    [IO.File]::WriteAllText($linuxFile, "#!/bin/bash`r`nprintf ok`r`n", [Text.UTF8Encoding]::new($false))
+    $linuxPackage.sha256 = (Get-FileHash $linuxFile).Hash
+    Write-TestCatalog $catalogPath @($linuxPackage)
+    $linuxCatalog = Import-PackageCatalog $catalogPath
+    Assert-Throws { New-PackageInstallScript $linuxCatalog @('linux-test') -OsType Linux } 'LF line endings' 'CRLF Linux scripts are blocked before deployment'
+
+    $crlfModulePath = Join-Path $testRoot 'Packages-Crlf.psm1'
+    $modulePath = Join-Path $project 'Modules\ServerBuilder.Packages.psm1'
+    $moduleSource = [IO.File]::ReadAllText($modulePath)
+    [IO.File]::WriteAllText($crlfModulePath, ([regex]::Replace($moduleSource, '\r?\n', "`r`n")), [Text.UTF8Encoding]::new($false))
+    try {
+        Import-Module $crlfModulePath -Force
+        $linuxRunner = New-PackageInstallScript $bundled @('nginx') -OsType Linux
+        Assert-True (-not $linuxRunner.Contains("`r")) 'Linux runner remains LF-only when the host module uses CRLF'
+    }
+    finally {
+        Remove-Module 'Packages-Crlf' -Force
+        Import-Module $modulePath -Force
+    }
 
     $restart = New-TestPackage $testRoot 'restart' @() '[pscustomobject]@{ RebootRequired = $true; Message = ''Restart is required but is not initiated.'' }'
     Write-TestCatalog $catalogPath @($restart)
