@@ -15,7 +15,7 @@ foreach ($file in $files) {
     if ($parseErrors.Count) { throw "Syntax errors in $($file.FullName): $($parseErrors.Message -join '; ')" }
 }
 Write-Output "PASS: PowerShell syntax ($($files.Count) files)."
-foreach ($test in 'Test-Setup.ps1','Test-Bootstrap.ps1','Test-Core.ps1','Test-Packages.ps1','Test-Azure.ps1') { & (Join-Path $PSScriptRoot $test) }
+foreach ($test in 'Test-Setup.ps1','Test-Bootstrap.ps1','Test-AzModuleSetup.ps1','Test-Core.ps1','Test-Packages.ps1','Test-Azure.ps1') { & (Join-Path $PSScriptRoot $test) }
 if ($SkipLinuxRunner) {
     Write-Warning 'SKIPPED: Synthetic Linux runner execution (-SkipLinuxRunner).'
 } else {

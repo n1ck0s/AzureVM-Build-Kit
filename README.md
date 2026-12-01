@@ -60,14 +60,15 @@ The demo uses clearly marked sample inventory. Authentication, Azure preview and
 
 ## Connect to Azure
 
-Install the four required Microsoft Az modules using the supplied script:
+Open the kit with `Start-Builder.cmd` and select **Connect to Azure**. It checks the workstation for `Az.Accounts`, `Az.Resources`, `Az.Compute`, and `Az.Network`. If any are missing, the app lists them and offers to install them from PowerShell Gallery for your Windows account. Select **Yes** to install them and continue to sign-in. The **Activity** tab shows progress. When all four are already available, the app goes straight to sign-in.
+
+You can also set up the modules from PowerShell 7 before opening the GUI. Use `-WhatIf` to list the proposed installs.
 
 ```powershell
 .\Install-Prerequisites.ps1
-.\Start-Builder.cmd
 ```
 
-The Azure module installer uses PowerShell Gallery and CurrentUser scope. Follow your organization's module-signing and execution-policy requirements; the launcher does not change execution policy. PowerShell runtime setup and Azure module installation are separate steps. The app does not install Azure modules or authenticate on launch.
+If a download fails, the error identifies the module. After resolving the issue, select **Connect to Azure** or rerun the script. Setup checks again and installs the remaining modules. The offline demo runs without Az modules or Gallery access.
 
 1. Select **Connect to Azure**. Interactive browser authentication supports your account's MFA requirements. For device authentication, tick **Device login** first and follow instructions in **Activity**.
 2. Select a subscription, existing resource group, region, compatible VM size and existing subnet.
@@ -170,6 +171,8 @@ Checks cover PowerShell syntax, installer source/hash/publisher validation, mock
 The Windows guest-runner tests use safe synthetic packages under PowerShell 7, and feature calls are mocked. The Ubuntu runner executes synthetic Bash packages through Git Bash, with root/cloud-init/system-path checks mocked only in the test harness; actual apt scripts are syntax-checked and never installed on the workstation. Native Ubuntu behavior and real Windows PowerShell 5.1 guest execution remain to be validated. One directory-junction test is explicitly skipped when the environment cannot create junctions. No Azure modules were installed and no subscription was accessed during development.
 
 Setup tests mock downloads, signatures, elevation and MSI processes. They do not install or upgrade PowerShell on the development workstation; an end-to-end MSI installation remains to be tested on a disposable Windows machine.
+
+Az prerequisite tests exercise both package managers, partial installs, retries, and `-WhatIf` with offline fixtures. A separate check downloaded the four Gallery modules to a temporary directory and imported them through the kit's Azure adapter.
 
 ## Current limits
 

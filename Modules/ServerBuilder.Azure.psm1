@@ -1,6 +1,7 @@
 #requires -Version 7.0
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$script:requiredAzModules = @('Az.Accounts', 'Az.Resources', 'Az.Compute', 'Az.Network')
 
 function Get-BuilderTemplatePath {
     param([Parameter(Mandatory)]$Plan)
@@ -23,15 +24,53 @@ function Get-BuilderValue {
     return $Default
 }
 
+function Get-BuilderMissingAzModule {
+    [CmdletBinding()]
+    param()
+    foreach ($name in $script:requiredAzModules) {
+        if (-not (Get-Module -Name $name -ListAvailable)) { $name }
+    }
+}
+
+function Install-BuilderAzModule {
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+    $missing = @(Get-BuilderMissingAzModule)
+    if (-not $missing.Count) {
+        Write-Information 'All required Azure PowerShell modules are available.' -InformationAction Continue
+        return
+    }
+    if (-not $PSCmdlet.ShouldProcess(($missing -join ', '), 'Install from PSGallery for the current Windows user')) { return }
+
+    $usePSResourceGet = Get-Command Install-PSResource -ErrorAction Ignore
+    if (-not $usePSResourceGet -and -not (Get-Command Install-Module -ErrorAction Ignore)) {
+        throw 'PowerShell needs Microsoft.PowerShell.PSResourceGet or PowerShellGet to install modules. Install a package manager and retry.'
+    }
+    foreach ($name in $missing) {
+        Write-Information "Installing $name from PSGallery for the current user..." -InformationAction Continue
+        $options = @{ Name = $name; Repository = 'PSGallery'; Scope = 'CurrentUser'; Confirm = $false; ErrorAction = 'Stop' }
+        try {
+            if ($usePSResourceGet) { Install-PSResource @options -TrustRepository -Quiet }
+            else { Install-Module @options -Force -AllowClobber }
+            if (-not (Get-Module -Name $name -ListAvailable)) { throw 'PowerShell cannot find the module on its module path after installation.' }
+        } catch {
+            throw "Could not install $name from PSGallery. $($_.Exception.Message) Run Install-Prerequisites.ps1 in PowerShell 7 to retry."
+        }
+    }
+    Write-Information 'All required Azure PowerShell modules are available.' -InformationAction Continue
+}
+
 function Initialize-BuilderAzure {
     [CmdletBinding()]
     param()
-    $required = @('Az.Accounts', 'Az.Resources', 'Az.Compute', 'Az.Network')
-    $missing = @($required | Where-Object { -not (Get-Module -ListAvailable -Name $_) })
+    $missing = @(Get-BuilderMissingAzModule)
     if ($missing.Count) {
-        throw "Missing PowerShell modules: $($missing -join ', '). Install-Module Az -Scope CurrentUser, then restart the builder."
+        throw "Missing Azure PowerShell modules: $($missing -join ', '). Select Connect to Azure or run Install-Prerequisites.ps1 in PowerShell 7."
     }
-    foreach ($name in $required) { Import-Module $name -ErrorAction Stop }
+    foreach ($name in $script:requiredAzModules) {
+        try { Import-Module $name -ErrorAction Stop }
+        catch { throw "Could not load $name. $($_.Exception.Message)" }
+    }
     Disable-AzContextAutosave -Scope Process | Out-Null
 }
 
@@ -305,4 +344,4 @@ function Invoke-BuilderDeployment {
     }
 }
 
-Export-ModuleMember -Function Initialize-BuilderAzure, Connect-BuilderAzure, Get-BuilderContext, Get-BuilderLocations, Get-BuilderResourceGroups, Get-BuilderSubnets, Get-BuilderSkus, Test-BuilderDeployment, Invoke-BuilderDeployment
+Export-ModuleMember -Function Get-BuilderMissingAzModule, Install-BuilderAzModule, Initialize-BuilderAzure, Connect-BuilderAzure, Get-BuilderContext, Get-BuilderLocations, Get-BuilderResourceGroups, Get-BuilderSubnets, Get-BuilderSkus, Test-BuilderDeployment, Invoke-BuilderDeployment

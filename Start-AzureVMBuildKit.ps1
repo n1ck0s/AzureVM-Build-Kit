@@ -106,7 +106,9 @@ $script:timer.Add_Tick({
     Update-Buttons
     try {
         $result = @($finished.PowerShell.EndInvoke($finished.Handle))
-        if ($finished.PowerShell.HadErrors) { throw ($finished.PowerShell.Streams.Error | Out-String) }
+        # Package discovery may suppress optional-provider lookups. EndInvoke throws
+        # terminating failures, and the error stream holds actionable nonterminating ones.
+        if ($finished.PowerShell.Streams.Error.Count) { throw ($finished.PowerShell.Streams.Error | Out-String) }
         $script:ui.StatusText.Text = 'Ready'
         & $finished.Done ($result | Select-Object -Last 1)
     } catch { Clear-Preview; Show-Failure $_ }
@@ -271,19 +273,41 @@ function Get-RegionData {
         Add-Activity "Loaded $(@($Result.Sizes).Count) compatible sizes and $(@($Result.Subnets).Count) subnets."
     }
 }
+function Start-BuilderAzureSignIn {
+    Start-BuilderTask 'Signing in to Azure. Follow the login prompt or Activity instructions.' {
+        param($Data)
+        [pscustomobject]@{ Subscriptions=@(Connect-BuilderAzure -UseDeviceAuthentication:$Data.DeviceLogin) }
+    } @{ DeviceLogin=[bool]$script:ui.DeviceLogin.IsChecked } {
+        param($Result)
+        $script:ui.ConnectionText.Text = 'Connected. Select a subscription and region to load current Azure inventory.'
+        Set-Items 'SubscriptionBox' $Result.Subscriptions
+        $script:ui.MainTabs.SelectedIndex = 0
+    }
+}
+
+function Complete-BuilderAzModuleCheck($Result) {
+    if (-not $Result.Missing.Count) { Start-BuilderAzureSignIn; return }
+
+    $message = "Install these modules from PowerShell Gallery (PSGallery) for your Windows account?`n`n$($Result.Missing -join [Environment]::NewLine)`n`nAzure sign-in will open when setup finishes."
+    $answer = [Windows.MessageBox]::Show($script:window, $message, 'Install Azure PowerShell modules', 'YesNo', 'Question', 'No')
+    if ($answer -ne 'Yes') {
+        $script:ui.StatusText.Text = 'Module setup skipped. Select Connect to Azure to try again.'
+        Add-Activity $script:ui.StatusText.Text
+        return
+    }
+    Start-BuilderTask 'Installing required Azure PowerShell modules' {
+        Install-BuilderAzModule -Confirm:$false
+    } @{} { Start-BuilderAzureSignIn }
+}
+
 $script:ui.ConnectButton.Add_Click({
+    if ($script:demoMode) { return }
     try {
         Clear-Preview
         $script:ui.MainTabs.SelectedIndex = 3
-        Start-BuilderTask 'Signing in to Azure; follow the login prompt or Activity instructions' {
-            param($Data)
-            [pscustomobject]@{ Subscriptions=@(Connect-BuilderAzure -UseDeviceAuthentication:$Data.DeviceLogin) }
-        } @{ DeviceLogin=[bool]$script:ui.DeviceLogin.IsChecked } {
-            param($Result)
-            $script:ui.ConnectionText.Text = 'Connected. Select a subscription and region to load current Azure inventory.'
-            Set-Items 'SubscriptionBox' $Result.Subscriptions
-            $script:ui.MainTabs.SelectedIndex = 0
-        }
+        Start-BuilderTask 'Checking required Azure PowerShell modules' {
+            [pscustomobject]@{ Missing = @(Get-BuilderMissingAzModule) }
+        } @{} { param($Result); Complete-BuilderAzModuleCheck $Result }
     } catch { Show-Failure $_ }
 })
 $script:ui.SubscriptionBox.Add_SelectionChanged({
@@ -574,6 +598,7 @@ if ($SmokeTest) {
     $script:smokeWorkerValue = $null
     Start-BuilderTask 'Checking asynchronous GUI worker' {
         param($Data)
+        Get-Command 'Missing-OptionalBuilderTestCommand' -ErrorAction Ignore
         $Data.LogQueue.Enqueue('Offline background worker completed.')
         [pscustomobject]@{ Value = $Data.Value }
     } @{ Value = 'worker-ok' } { param($Result); $script:smokeWorkerValue = $Result.Value }
