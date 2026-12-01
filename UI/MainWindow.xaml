@@ -87,7 +87,10 @@
         </TabItem>
         <TabItem Header="Review">
           <Grid Margin="22,20"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-            <DockPanel Margin="0,0,0,12"><Button x:Name="ReviewButton" Content="Refresh build plan" DockPanel.Dock="Left"/><Button x:Name="PreviewButton" Content="Validate + Azure preview" DockPanel.Dock="Left"/><TextBlock Text="Preview creates no resources." Foreground="#64748B" VerticalAlignment="Center"/></DockPanel>
+            <StackPanel Margin="0,0,0,12">
+              <WrapPanel><Button x:Name="ReviewButton" Content="Refresh build plan"/><Button x:Name="EstimateButton" Content="Check cost and quota"/><Button x:Name="PreviewButton" Content="Validate + Azure preview"/></WrapPanel>
+              <ScrollViewer MaxHeight="150" VerticalScrollBarVisibility="Auto"><TextBlock x:Name="EstimateText" Foreground="#174A77" Margin="0,8,0,0" TextWrapping="Wrap"/></ScrollViewer>
+            </StackPanel>
             <TextBox Grid.Row="1" x:Name="ReviewText" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" FontFamily="Consolas" FontSize="12" VerticalScrollBarVisibility="Auto" Text="Configure infrastructure and applications, then refresh the build plan." Margin="0,0,0,14"/>
             <TextBlock Grid.Row="2" Text="Deployment creates billable Azure resources and installs the selected packages. Review the Azure changes before deploying." TextWrapping="Wrap" Foreground="#334155" Margin="0,0,0,14"/>
             <StackPanel Grid.Row="3" Orientation="Horizontal"><Button x:Name="ImportButton" Content="Import plan…"/><Button x:Name="ExportButton" Content="Export plan…"/><Button x:Name="DeployButton" Content="Deploy reviewed build" Background="#0078D4" Foreground="White" BorderThickness="0" IsEnabled="False"/></StackPanel>

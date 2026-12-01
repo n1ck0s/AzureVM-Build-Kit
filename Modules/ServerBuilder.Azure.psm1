@@ -2,6 +2,7 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $script:requiredAzModules = @('Az.Accounts', 'Az.Resources', 'Az.Compute', 'Az.Network')
+. (Join-Path $PSScriptRoot 'ServerBuilder.Estimates.ps1')
 
 function Get-BuilderTemplatePath {
     param([Parameter(Mandatory)]$Plan)
@@ -163,6 +164,7 @@ function Get-BuilderSkus {
             Name = $sku.Name
             DisplayName = "$($sku.Name) | $cores vCPU | $memory GB"
             Cores = $cores
+            Family = [string](Get-BuilderValue $sku 'Family')
             MemoryGB = $memory
             PremiumIO = ($capabilities['PremiumIO'] -eq 'True')
         }
@@ -212,6 +214,7 @@ function Assert-BuilderTarget {
     $imageDisk = Get-BuilderValue $image 'OSDiskImage'
     $minimumDiskSize = Get-BuilderValue $imageDisk 'SizeInGb' 0
     if ([int]$Plan.OsDiskSizeGB -lt [int]$minimumDiskSize) { throw "The image needs an OS disk of at least $minimumDiskSize GB." }
+    return $skus[0]
 }
 
 function Test-BuilderDeployment {
@@ -222,7 +225,11 @@ function Test-BuilderDeployment {
         [Parameter(Mandatory)]$Context
     )
     $parameters = New-BuildParameters -Plan $Plan -AdminPassword $AdminPassword
-    Assert-BuilderTarget -Plan $Plan -Context $Context
+    $sku = Assert-BuilderTarget -Plan $Plan -Context $Context
+    $quota = Get-BuilderCpuQuota -Sku $sku -Location $Plan.Location -Context $Context
+    if ($quota.Status -eq 'Insufficient') {
+        throw "Insufficient vCPU quota in $($Plan.Location) for $($Plan.VmSize).`n$($quota.Summary)`nChoose a different size or region, or request a quota increase."
+    }
     $arguments = @{
         ResourceGroupName = $Plan.ResourceGroupName
         TemplateFile = Get-BuilderTemplatePath -Plan $Plan
@@ -257,7 +264,7 @@ function Test-BuilderDeployment {
         }
     }
     $summary = ($changes | ForEach-Object { "$($_.ChangeType): $($_.ResourceId)" }) -join [Environment]::NewLine
-    [pscustomobject]@{ Valid = $true; Summary = $summary; Changes = $changes }
+    [pscustomobject]@{ Valid = $true; Summary = $summary; Changes = $changes; Quota = $quota }
 }
 
 function Read-BuilderPackageResult {
@@ -309,7 +316,8 @@ function Invoke-BuilderDeployment {
     # Prepare and hash-verify packages before any resource is created.
     $expectedPackageIds = @(Resolve-BuildPackages -Catalog $Catalog -PackageIds @($Plan.PackageIds) -OsType $osType | ForEach-Object Id)
     $guestScript = New-PackageInstallScript -Catalog $Catalog -PackageIds @($Plan.PackageIds) -OsType $osType
-    $null = Test-BuilderDeployment -Plan $Plan -AdminPassword $AdminPassword -Context $Context
+    $preflight = Test-BuilderDeployment -Plan $Plan -AdminPassword $AdminPassword -Context $Context
+    & $Log $preflight.Quota.Summary | Out-Null
     $parameters = New-BuildParameters -Plan $Plan -AdminPassword $AdminPassword
     $deploymentName = 'asb-{0}-{1}' -f $Plan.VmName, [guid]::NewGuid().ToString('N').Substring(0,12)
     & $Log "Creating VM '$($Plan.VmName)' in '$($Plan.Location)'. Deployment: $deploymentName" | Out-Null
@@ -344,4 +352,4 @@ function Invoke-BuilderDeployment {
     }
 }
 
-Export-ModuleMember -Function Get-BuilderMissingAzModule, Install-BuilderAzModule, Initialize-BuilderAzure, Connect-BuilderAzure, Get-BuilderContext, Get-BuilderLocations, Get-BuilderResourceGroups, Get-BuilderSubnets, Get-BuilderSkus, Test-BuilderDeployment, Invoke-BuilderDeployment
+Export-ModuleMember -Function Get-BuilderMissingAzModule, Install-BuilderAzModule, Initialize-BuilderAzure, Connect-BuilderAzure, Get-BuilderContext, Get-BuilderLocations, Get-BuilderResourceGroups, Get-BuilderSubnets, Get-BuilderSkus, Get-BuilderRetailEstimate, Get-BuilderCpuQuota, Test-BuilderDeployment, Invoke-BuilderDeployment

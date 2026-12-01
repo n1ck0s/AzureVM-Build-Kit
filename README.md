@@ -74,11 +74,19 @@ If a download fails, the error identifies the module. After resolving the issue,
 2. Select a subscription, existing resource group, region, compatible VM size and existing subnet.
 3. Select **Windows Server** or **Ubuntu Server LTS**, then the server image. Enter the server name, local administrator, disk configuration and ownership tags. Windows requires a password; Ubuntu requires an SSH public key.
 4. In **Applications**, open a reviewed catalogue from your Git checkout, select a server function, and adjust the package checkboxes. Only profiles and packages for the selected operating system appear. Dependencies are added automatically and displayed in installation order in the build review.
-5. In **Review**, refresh the plan and select **Validate + Azure preview**. This performs read checks, ARM validation and What-If without creating resources.
+5. In **Review**, select **Check cost and quota** to compare sizes, or select **Validate + Azure preview** for the full build. A successful preview shows the cost estimate, available vCPU quota, and ARM What-If results.
 6. Review the changes, then select **Deploy reviewed build** and confirm the specific VM, resource group, region and subscription. This creates billable resources. Changes to the configuration invalidate the preview.
 7. Keep the application open during deployment. **Activity** records progress and the final result. A required reboot is reported for you to schedule; package scripts must not initiate one.
 
 The Azure identity needs sufficient permissions to read inventory, validate/preview deployments, create the VM/NIC/NSG/disk and managed identity, join the selected subnet, and execute VM Run Command. Resource-group Contributor plus suitable subnet permissions is a common starting point; your administrator should scope access according to policy. The app does not grant itself access or register providers automatically. Ensure Microsoft.Compute and Microsoft.Network are registered in the subscription.
+
+### Cost and quota checks
+
+After selecting a subscription, region, VM size, OS and disk, open **Review → Check cost and quota**. You can compare configurations before entering guest credentials. Changing the build clears the previous result.
+
+The monthly estimate uses public USD pay-as-you-go rates for one VM running 730 hours and one locally redundant managed OS disk. Windows Server uses the Windows compute rate and Ubuntu uses the base VM rate. Disk capacity rounds up to the billed tier (for example, a 129 GiB Premium SSD uses P15 at 256 GiB). The estimate excludes discounts, reservations, tax, network traffic, disk transactions, backup, and other services. When a price is unavailable or ambiguous, the kit shows the available component and marks the total unavailable. [Azure Retail Prices API](https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices)
+
+The kit reads current usage and limits for **total regional vCPUs** and **the selected VM size family** in the chosen subscription. Either quota falling short blocks preview and deployment. The kit checks quota again before creating resources. Missing quota records or denied usage reads appear as unavailable, and Azure template validation still runs. Quota results are a snapshot. Azure also checks physical capacity at allocation time. [Azure vCPU quotas](https://learn.microsoft.com/en-us/azure/virtual-machines/quotas)
 
 ## What the application creates
 
@@ -176,7 +184,7 @@ Az prerequisite tests exercise both package managers, partial installs, retries,
 
 ## Current limits
 
-This version builds new Windows and Ubuntu VMs. It does not include other Linux distributions, ARM64 images, Ubuntu Pro, SSH private-key generation/storage, domain join, Azure Compute Gallery images, availability zones, data disks, custom per-application parameter forms, automatic Git synchronization, cost estimates, quota guarantees, central approval workflows, monitoring/backup policy configuration or automatic cleanup. Customize reviewed package scripts and role profiles for server-specific configuration. These are natural extension points rather than completed features.
+This version builds new Windows and Ubuntu VMs. It does not include other Linux distributions, ARM64 images, Ubuntu Pro, SSH private-key generation/storage, domain join, Azure Compute Gallery images, availability zones, data disks, custom per-application parameter forms, automatic Git synchronization, negotiated pricing, quota increase requests, central approval workflows, monitoring/backup policy configuration or automatic cleanup. Customize reviewed package scripts and role profiles for server-specific configuration. These are natural extension points rather than completed features.
 
 ## Microsoft references
 

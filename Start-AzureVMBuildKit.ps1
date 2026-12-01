@@ -33,7 +33,7 @@ foreach ($name in @('ModeText','ConnectButton','DeviceLogin','ConnectionText','M
     'ResourceGroupBox','SizeBox','SubnetBox','VmNameBox','OperatingSystemBox','ImageBox','AdminBox','PasswordInput','DiskTypeBox','DiskSizeBox',
     'PasswordPanel','SshPanel','SshKeyInput','LoadSshKeyButton','DiskSizeLabel',
     'EnvironmentBox','OwnerBox','CatalogButton','CatalogText','RoleBox','RoleDescription','PackagePanel','ReviewButton',
-    'PreviewButton','ReviewText','ImportButton','ExportButton','DeployButton','LogText','StatusText','BusyBar')) {
+    'PreviewButton','EstimateButton','EstimateText','ReviewText','ImportButton','ExportButton','DeployButton','LogText','StatusText','BusyBar')) {
     $script:ui[$name] = $script:window.FindName($name)
     if (-not $script:ui[$name]) { throw "Missing UI control: $name" }
 }
@@ -52,11 +52,13 @@ function Update-Buttons {
     }
     $script:ui.ConnectButton.IsEnabled = -not $busy -and -not $script:demoMode
     $script:ui.PreviewButton.IsEnabled = -not $busy -and -not $script:demoMode -and $null -ne $script:ui.SubscriptionBox.SelectedItem
+    $script:ui.EstimateButton.IsEnabled = $script:ui.PreviewButton.IsEnabled -and $null -ne $script:ui.SizeBox.SelectedItem
     $script:ui.DeployButton.IsEnabled = -not $busy -and -not $script:demoMode -and $null -ne $script:previewJson
     $script:ui.BusyBar.Visibility = if ($busy) { 'Visible' } else { 'Collapsed' }
 }
 function Clear-Preview {
     $script:previewJson = $null
+    $script:ui.EstimateText.Text = if ($script:demoMode) { 'Live prices and subscription quotas are available in connected mode.' } else { '' }
     Update-Buttons
 }
 function Show-Failure($ErrorObject) {
@@ -441,6 +443,32 @@ $script:ui.ImportButton.Add_Click({
         }
     } catch { Show-Failure $_ }
 })
+$script:ui.EstimateButton.Add_Click({
+    if ($script:demoMode) { return }
+    try {
+        Clear-Preview
+        $sub = $script:ui.SubscriptionBox.SelectedItem
+        $sku = $script:ui.SizeBox.SelectedItem
+        $size = 0
+        if (-not [int]::TryParse($script:ui.DiskSizeBox.Text, [ref]$size) -or $size -lt 1 -or $size -gt 4095) {
+            throw 'Enter an OS disk size from 1 to 4095 GiB to estimate the build.'
+        }
+        $plan = @{
+            Location = $script:ui.LocationBox.SelectedItem.Location; VmSize = $sku.Name; OsType = Get-UiOsType
+            OsDiskType = $script:ui.DiskTypeBox.SelectedItem; OsDiskSizeGB = $size
+        }
+        Start-BuilderTask 'Checking retail prices and subscription vCPU quota' {
+            param($Data)
+            $context = Get-BuilderContext -SubscriptionId $Data.Subscription -TenantId $Data.Tenant
+            $quota = Get-BuilderCpuQuota -Sku $Data.Sku -Location $Data.Plan.Location -Context $context
+            $cost = Get-BuilderRetailEstimate -Plan $Data.Plan
+            [pscustomobject]@{ Summary = "$($cost.Summary)`n$($quota.Summary)" }
+        } @{ Subscription=$sub.Id; Tenant=$sub.TenantId; Sku=$sku; Plan=$plan } {
+            param($Result)
+            $script:ui.EstimateText.Text = $Result.Summary
+        }
+    } catch { Show-Failure $_ }
+})
 $script:ui.PreviewButton.Add_Click({
     try {
         Clear-Preview
@@ -451,11 +479,13 @@ $script:ui.PreviewButton.Add_Click({
             param($Data)
             $context = Get-BuilderContext -SubscriptionId $Data.Plan.SubscriptionId -TenantId $Data.Plan.TenantId
             $preview = Test-BuilderDeployment -Plan $Data.Plan -AdminPassword $Data.AdminPassword -Context $context
-            [pscustomobject]@{ Plan=$Data.Plan; Preview=$preview }
+            $cost = Get-BuilderRetailEstimate -Plan $Data.Plan
+            [pscustomobject]@{ Plan=$Data.Plan; Preview=$preview; Estimate="$($cost.Summary)`n$($preview.Quota.Summary)" }
         } @{ Plan=$plan; AdminPassword=$password } {
             param($Result)
             if (-not $Result.Preview.Valid) { throw 'Azure validation did not pass.' }
             $script:previewJson = $Result.Plan | ConvertTo-Json -Depth 12 -Compress
+            $script:ui.EstimateText.Text = $Result.Estimate
             $script:ui.ReviewText.Text = (Get-PlanReview $Result.Plan) + "`n`nAZURE WHAT-IF`n" + $Result.Preview.Summary
             Add-Activity 'Azure validation and preview completed. The reviewed build can now be deployed.'
             Update-Buttons
@@ -470,7 +500,7 @@ $script:ui.DeployButton.Add_Click({
             throw 'The build has changed or has not passed preview. Run Validate + Azure preview again.'
         }
         $answer = [Windows.MessageBox]::Show($script:window,
-            "Create $($plan.VmName) in $($plan.ResourceGroupName), $($plan.Location), subscription $($plan.SubscriptionId)?`n`nThis creates billable resources and executes the reviewed application packages.",
+            "Create $($plan.VmName) in $($plan.ResourceGroupName), $($plan.Location), subscription $($plan.SubscriptionId)?`n`n$($script:ui.EstimateText.Text)`n`nThis creates billable resources and executes the reviewed application packages.",
             'Deploy reviewed build', 'YesNo', 'Question', 'No')
         if ($answer -ne 'Yes') { return }
         $password = Get-PreviewPassword $plan
@@ -593,7 +623,7 @@ if ($SmokeTest) {
     Apply-ImportedPlan $roundTrip @{ Sizes=$script:ui.SizeBox.ItemsSource; Subnets=$script:ui.SubnetBox.ItemsSource }
     if ((Get-UiPlan).VmName -ne $roundTrip.VmName) { throw 'Plan import did not restore the server name.' }
     if ((Get-UiPlan).Tags.CostCenter -ne 'IT-100') { throw 'Plan import must preserve additional tags.' }
-    if ($script:ui.DeployButton.IsEnabled -or $script:ui.PreviewButton.IsEnabled) { throw 'Demo must never enable live Azure operations.' }
+    if ($script:ui.DeployButton.IsEnabled -or $script:ui.PreviewButton.IsEnabled -or $script:ui.EstimateButton.IsEnabled) { throw 'Demo must never enable live Azure operations.' }
     # Exercise the same asynchronous runspace and dispatcher path used by Azure tasks.
     $script:smokeWorkerValue = $null
     Start-BuilderTask 'Checking asynchronous GUI worker' {

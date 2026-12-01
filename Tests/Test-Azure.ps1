@@ -31,6 +31,14 @@ function Assert-Throws([scriptblock]$Action, [string]$Pattern, [string]$Descript
     function script:Resolve-BuildPackages { param($Catalog, $PackageIds, $OsType) $script:State.PackageResolveOs = $OsType; & $script:RealPackages.ExportedCommands['Resolve-BuildPackages'] -Catalog $Catalog -PackageIds $PackageIds -OsType $OsType }
     function script:New-PackageInstallScript { param($Catalog, $PackageIds, $OsType) if ($script:State.PackageFailure) { throw 'Package hash mismatch' }; $script:State.PackageScriptOs = $OsType; & $script:RealPackages.ExportedCommands['New-PackageInstallScript'] -Catalog $Catalog -PackageIds $PackageIds -OsType $OsType }
     function script:Get-AzComputeResourceSku { [CmdletBinding()]param($Location, $DefaultProfile) $script:State.Reads++; $script:State.Skus }
+    function script:Get-AzVMUsage {
+        [CmdletBinding()]param($Location, $DefaultProfile)
+        $script:State.Reads++
+        $script:State.QuotaLocation = $Location
+        $script:State.QuotaSubscription = $DefaultProfile.Subscription.Id
+        if ($script:State.UsageDenied) { throw 'Access denied to regional usage' }
+        $script:State.Usage
+    }
     function script:Get-AzResourceGroup { [CmdletBinding()]param($Name, $DefaultProfile) $script:State.Reads++; [pscustomobject]@{ ResourceGroupName = $Name; Location = 'australiasoutheast' } }
     function script:Get-AzVirtualNetwork { [CmdletBinding()]param($Name, $ResourceGroupName, $DefaultProfile) $script:State.Reads++; $script:State.Network }
     function script:Get-AzResource { [CmdletBinding()]param($ResourceGroupName, $DefaultProfile) $script:State.Reads++; $script:State.Resources }
@@ -62,9 +70,13 @@ function Reset-Fixtures {
             @{ Name = 'PremiumIO'; Value = 'True' }, @{ Name = 'vCPUs'; Value = '2' }, @{ Name = 'MemoryGB'; Value = '8' }
         )
         $script:State = @{
-            Reads = 0; Writes = 0; PackageFailure = $false; Resources = @(); Validation = @()
+            Reads = 0; Writes = 0; PackageFailure = $false; UsageDenied = $false; Resources = @(); Validation = @()
             Image = [pscustomobject]@{ HyperVGeneration = 'V2'; Architecture = 'x64'; OSDiskImage = @{ SizeInGb = 127 } }
-            Skus = @([pscustomobject]@{ Name = 'Standard_D2s_v5'; ResourceType = 'virtualMachines'; Locations = @('australiaeast'); Capabilities = $caps; Restrictions = @() })
+            Skus = @([pscustomobject]@{ Name = 'Standard_D2s_v5'; Family = 'standardDSv5Family'; ResourceType = 'virtualMachines'; Locations = @('australiaeast'); Capabilities = $caps; Restrictions = @() })
+            Usage = @(
+                @{ Name=@{ Value='cores' }; CurrentValue=8; Limit=10 }
+                @{ Name=@{ Value='standardDSv5Family' }; CurrentValue=0; Limit=2 }
+            )
             Network = [pscustomobject]@{ Name = 'private-vnet'; ResourceGroupName = 'network-rg'; Location = 'australiaeast'; Subnets = @([pscustomobject]@{ Name = 'servers'; Id = $Id; Delegations = @() }) }
             Changes = @(
                 [pscustomobject]@{ ChangeType = 'Create'; ResourceId = '/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/server-rg/providers/Microsoft.Compute/virtualMachines/APP01' }
@@ -94,12 +106,28 @@ Assert-True (@(Get-BuilderSkus -Location australiaeast -Context $context).Count 
 Reset-Fixtures
 $preview = Test-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context
 Assert-True ($preview.Valid -and $preview.Summary -match 'Create') 'Preview validates and returns resource changes'
+Assert-True ($preview.Quota.Status -eq 'Sufficient' -and $preview.Quota.Summary -match '2 remaining') 'Exactly meeting regional and family quota is sufficient'
+Assert-True ((& $module { $script:State.QuotaLocation }) -eq $plan.Location -and (& $module { $script:State.QuotaSubscription }) -eq $subscription) 'Usage lookup is scoped to the selected subscription and region'
 Assert-True ((& $module { $script:State.Writes }) -eq 0) 'Preview makes no resource writes'
 $windowsPreviewArguments = & $module { $script:State.ValidationArguments }
 Assert-True ($windowsPreviewArguments.TemplateFile -match 'windows-vm\.json$' -and $windowsPreviewArguments.TemplateParameterObject.adminPassword -is [securestring]) 'Legacy Windows preview retains its template and SecureString password'
 $windowsImageArguments = & $module { $script:State.ImageArguments }
 Assert-True ($windowsImageArguments.PublisherName -eq 'MicrosoftWindowsServer' -and $windowsImageArguments.Offer -eq 'WindowsServer' -and $windowsImageArguments.Skus -eq '2022-datacenter-g2') 'Windows image lookup is unchanged'
 $wrong = [pscustomobject]@{ Subscription = @{ Id = [guid]::NewGuid() }; Tenant = @{ Id = $tenant } }
+& $module { $script:State.Usage[1].Limit = 0 }
+Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -Confirm:$false } 'Insufficient vCPU quota' 'Deployment rechecks family quota after an otherwise passing preview'
+Assert-True ((& $module { $script:State.Writes }) -eq 0) 'A quota shortfall blocks all writes'
+& $module { $script:State.Usage = @(@{ Name=@{ Value='cores' }; CurrentValue=10; Limit=10 }) }
+Assert-Throws { Test-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context } 'Insufficient vCPU quota' 'A confirmed regional shortfall wins even when the family quota is missing'
+& $module { $script:State.Usage[0].CurrentValue = 0 }
+Assert-True ((Test-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context).Quota.Status -eq 'Unknown') 'A missing family cannot be reported as sufficient'
+Reset-Fixtures
+& $module { $script:State.Usage[0].Remove('Limit') }
+Assert-True ((Test-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context).Quota.Status -eq 'Unknown') 'A missing numeric limit is unknown, not zero'
+& $module { $script:State.UsageDenied = $true }
+$unknownPreview = Test-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context
+Assert-True ($unknownPreview.Valid -and $unknownPreview.Quota.Summary -match 'unavailable') 'Usage permission failure is explicit and still runs ARM validation'
+Reset-Fixtures
 Assert-Throws { Test-BuilderDeployment -Plan $plan -AdminPassword $password -Context $wrong } 'does not match' 'Mismatched Azure subscription is rejected'
 & $module { $script:State.Network.Location = 'westus' }
 Assert-Throws { Test-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context } 'same Azure region' 'Cross-region subnet is rejected'
