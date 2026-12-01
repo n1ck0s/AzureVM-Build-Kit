@@ -53,7 +53,7 @@ function Invoke-BuilderBootstrap {
         $runtime = Find-BuilderPowerShell
         if (-not $runtime) { throw 'PowerShell 7.2 or later was not found after setup. Run Install-PowerShell7.cmd and check the installer result.' }
     }
-    $arguments = @('-NoLogo', '-NoProfile', '-STA', '-File', (Join-Path $script:BuilderBootstrapRoot 'Start-AzureServerBuilder.ps1'))
+    $arguments = @('-NoLogo', '-NoProfile', '-STA', '-File', (Join-Path $script:BuilderBootstrapRoot 'Start-AzureVMBuildKit.ps1'))
     if ($Demo) { $arguments += '-Demo' }
     if ($CatalogPath) { $arguments += @('-CatalogPath', $CatalogPath) }
     if ($SmokeTest) { $arguments += '-SmokeTest' }

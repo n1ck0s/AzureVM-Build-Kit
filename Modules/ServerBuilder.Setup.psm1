@@ -75,7 +75,7 @@ function Invoke-SetupHttp {
             $request.AllowAutoRedirect = $false
             $request.Timeout = 30000
             $request.ReadWriteTimeout = 30000
-            $request.UserAgent = 'AzureServerBuilder-PowerShellSetup/1.0'
+            $request.UserAgent = 'AzureVMBuildKit-PowerShellSetup/1.0'
             $request.Accept = '*/*'
             $response = $null
             try {

@@ -1,4 +1,6 @@
-# Azure Server Builder
+# Azure VM Build Kit
+
+Built by Nick Pylarinos.
 
 A PowerShell/WPF desktop application for defining a Windows Server or Ubuntu Server LTS VM, selecting a server function and approved application packages, reviewing Azure changes, and deploying the build.
 
@@ -47,7 +49,7 @@ Run the launcher from this folder:
 Or:
 
 ```powershell
-pwsh -NoProfile -STA -File .\Start-AzureServerBuilder.ps1 -Demo
+pwsh -NoProfile -STA -File .\Start-AzureVMBuildKit.ps1 -Demo
 ```
 
 The demo uses clearly marked sample inventory. Authentication, Azure preview and deployment are disabled. You can explore the GUI, choose a role and packages, and export a build plan. Demo subscription and subnet IDs are placeholders.
@@ -126,7 +128,7 @@ Ubuntu packages run as root using **RunShellScript**, after waiting for cloud-in
 The `Catalog` directory can live in this repository or a separate Git repository. Use your normal authenticated Git client to clone/check out a reviewed commit. In the GUI, use **Open catalogue** to select its `catalog.json`, or start with:
 
 ```powershell
-pwsh -STA -File .\Start-AzureServerBuilder.ps1 -CatalogPath C:\Repos\server-packages\catalog.json
+pwsh -STA -File .\Start-AzureVMBuildKit.ps1 -CatalogPath C:\Repos\server-packages\catalog.json
 ```
 
 The GUI reads a local Git checkout. It does not perform Git login, pull, push or approval operations. After updating the checkout, reopen the catalogue. Package scripts are SHA-256 checked when loaded and again before Azure resources are created. Hashes detect changes; they do not establish publisher trust. Keep catalogue changes under normal code review and repository access controls.

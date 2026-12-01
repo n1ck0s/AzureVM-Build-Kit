@@ -25,6 +25,6 @@ if ($SkipLinuxRunner) {
     & (Join-Path $PSScriptRoot 'Test-LinuxRunner.ps1') @runnerOptions
 }
 if (-not $SkipGui) {
-    & (Join-Path $project 'Start-AzureServerBuilder.ps1') -Demo -SmokeTest
+    & (Join-Path $project 'Start-AzureVMBuildKit.ps1') -Demo -SmokeTest
 }
 Write-Output 'PASS: All requested offline checks. Azure resources were not accessed.'

@@ -82,7 +82,7 @@ try {
     Assert-True ($exitCode -eq 0 -and $state.LaunchCalls -eq 1) 'An existing suitable runtime launches the builder'
     Assert-True ($state.PromptCalls -eq 0 -and $state.SetupCalls -eq 0) 'An existing runtime needs no prompt, download, or installation'
     Assert-True ($state.LaunchPath -eq $state.InitialRuntime.Path) 'The selected PowerShell executable is used explicitly'
-    $expectedArguments = @('-NoLogo', '-NoProfile', '-STA', '-File', (Join-Path $project 'Start-AzureServerBuilder.ps1'))
+    $expectedArguments = @('-NoLogo', '-NoProfile', '-STA', '-File', (Join-Path $project 'Start-AzureVMBuildKit.ps1'))
     Assert-True (($state.LaunchArguments -join "`n") -eq ($expectedArguments -join "`n")) 'Default launch passes the GUI script to an STA PowerShell process'
 
     Reset-BootstrapFixture
