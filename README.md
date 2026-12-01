@@ -4,11 +4,41 @@ A PowerShell/WPF desktop application for defining a Windows Server or Ubuntu Ser
 
 **Status:** the desktop UI and offline tests have been exercised. Live authentication, Azure template validation, VM deployment and real Windows/Ubuntu application installation have **not** been tested against an Azure subscription. Start with an isolated development resource group.
 
+## Set up PowerShell 7
+
+Double-click **`Start-Builder.cmd`** on the Windows admin workstation. The launcher looks for stable PowerShell 7.2 or later on PATH and in the standard installation directories. If it finds a compatible runtime, it opens the builder. Otherwise, it offers to download and install **Microsoft PowerShell 7 LTS**. You can decline and exit, or accept and continue into the builder once setup finishes. If Windows requests a restart, restart when convenient and run the launcher again.
+
+You can also run the setup directly, without having PowerShell 7 installed:
+
+```bat
+Install-PowerShell7.cmd
+```
+
+To **download the verified installer without installing it**:
+
+```bat
+Install-PowerShell7.cmd -DownloadOnly
+```
+
+For another destination:
+
+```bat
+Install-PowerShell7.cmd -DownloadOnly -DestinationDirectory "C:\Installers\PowerShell"
+```
+
+Setup runs in PowerShell 7 or the Windows PowerShell 5.1 included with Windows. It checks Microsoft's release metadata for the latest PowerShell 7 LTS with an MSI for the workstation's architecture (x64 or ARM64). It verifies the file against the published SHA-256 digest and checks its Microsoft Authenticode signature before reporting a successful download. [Microsoft installation documentation](https://learn.microsoft.com/en-us/powershell/scripting/install/install-powershell-on-windows)
+
+Setup prints the verified installer's full path. Each download gets a unique filename under `%LOCALAPPDATA%\AzureServerBuilder\Downloads` by default. Use `-DownloadOnly` to save an MSI even when PowerShell 7 is already installed.
+
+Downloading requires access to the official PowerShell GitHub repository and its release assets. Installing may prompt for Windows administrator approval. If workstation policy blocks local scripts, use your organisation's approved software distribution channel or the manual MSI download in Microsoft's instructions above.
+
+For unattended launcher checks, `Start-Builder.cmd -NonInteractive` returns an error instead of prompting or installing when a compatible runtime is missing. To inspect setup actions without downloading or installing, run `Install-PowerShell7.cmd -WhatIf`.
+
 ## Start the offline demo
 
 Requires Windows and PowerShell **7.2 or later**, launched in STA mode. Windows PowerShell 5.1 is not the desktop application's runtime.
 
-Open PowerShell 7 in this folder:
+Run the launcher from this folder:
 
 ```powershell
 .\Start-Builder.cmd -Demo
@@ -35,7 +65,7 @@ Install the four required Microsoft Az modules using the supplied script:
 .\Start-Builder.cmd
 ```
 
-The installer uses PowerShell Gallery and CurrentUser scope. Follow your organization's module-signing and execution-policy requirements; the launcher does not change execution policy. The app does not install modules or authenticate on launch.
+The Azure module installer uses PowerShell Gallery and CurrentUser scope. Follow your organization's module-signing and execution-policy requirements; the launcher does not change execution policy. PowerShell runtime setup and Azure module installation are separate steps. The app does not install Azure modules or authenticate on launch.
 
 1. Select **Connect to Azure**. Interactive browser authentication supports your account's MFA requirements. For device authentication, tick **Device login** first and follow instructions in **Activity**.
 2. Select a subscription, existing resource group, region, compatible VM size and existing subnet.
@@ -133,9 +163,11 @@ pwsh -NoProfile -STA -File .\Tests\Test-All.ps1
 
 If those tools are outside their normal locations, supply `-BashPath` and `-PythonPath`. To explicitly omit synthetic Linux execution when the tools are unavailable, use `-SkipLinuxRunner`; that omission is reported. `-SkipGui` omits the WPF smoke check.
 
-Checks cover PowerShell syntax, Windows/Linux plan rules, SSH key validation, secret-free export, legacy migration, both ARM templates, OS-compatible dependency ordering, tampered scripts, safe guest-runner success/failure/reboot outcomes, mocked Azure validation/deployment guards, WPF rendering, image/authentication switching, role filtering, plan import, preview invalidation and the asynchronous GUI worker.
+Checks cover PowerShell syntax, installer source/hash/publisher validation, mocked setup and launcher behavior, Windows/Linux plan rules, SSH key validation, secret-free export, legacy migration, both ARM templates, OS-compatible dependency ordering, tampered scripts, safe guest-runner success/failure/reboot outcomes, mocked Azure validation/deployment guards, WPF rendering, image/authentication switching, role filtering, plan import, preview invalidation and the asynchronous GUI worker.
 
 The Windows guest-runner tests use safe synthetic packages under PowerShell 7, and feature calls are mocked. The Ubuntu runner executes synthetic Bash packages through Git Bash, with root/cloud-init/system-path checks mocked only in the test harness; actual apt scripts are syntax-checked and never installed on the workstation. Native Ubuntu behavior and real Windows PowerShell 5.1 guest execution remain to be validated. One directory-junction test is explicitly skipped when the environment cannot create junctions. No Azure modules were installed and no subscription was accessed during development.
+
+Setup tests mock downloads, signatures, elevation and MSI processes. They do not install or upgrade PowerShell on the development workstation; an end-to-end MSI installation remains to be tested on a disposable Windows machine.
 
 ## Current limits
 
