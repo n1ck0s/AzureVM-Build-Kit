@@ -152,19 +152,21 @@ try {
         Import-Module $modulePath -Force
     }
 
-    $restart = New-TestPackage $testRoot 'restart' @() '[pscustomobject]@{ RebootRequired = $true; Message = ''Restart is required but is not initiated.'' }'
+    $restart = New-TestPackage $testRoot 'restart' @() '[pscustomobject]@{ RebootRequired = $true; ExitCode = 3010; Message = ''Restart is required but is not initiated.'' }'
     Write-TestCatalog $catalogPath @($restart)
     $catalog = Import-PackageCatalog $catalogPath
     $run = Invoke-TestRunner (New-PackageInstallScript $catalog @('restart')) $testRoot
     Assert-True ($run.Result.success -and $run.Result.rebootRequired) 'Restart requirement propagates without rebooting'
+    Assert-True ($run.Result.packages[0].exitCode -eq 3010) 'Windows package-reported exit codes survive the guest summary'
 
-    $failure = New-TestPackage $testRoot 'failure' @() 'throw ''Deliberate offline test failure'''
+    $failure = New-TestPackage $testRoot 'failure' @() '$failure = [Exception]::new(''Deliberate offline test failure''); $failure.Data[''ExitCode''] = 1603; throw $failure'
     $afterFailure = New-TestPackage $testRoot 'after-failure' @('failure')
     Write-TestCatalog $catalogPath @($failure,$afterFailure)
     $catalog = Import-PackageCatalog $catalogPath
     $run = Invoke-TestRunner (New-PackageInstallScript $catalog @('after-failure')) $testRoot
     Assert-True ($run.ExitCode -ne 0 -and -not $run.Result.success) 'Guest failure produces nonzero exit and failure sentinel'
     Assert-True (($run.Result.packages.status -join ',') -eq 'failed,skipped') 'Subsequent packages are skipped after failure'
+    Assert-True ($run.Result.packages[0].exitCode -eq 1603) 'Windows installer failures carry an explicit numeric code'
 
     $invalid = New-TestPackage $testRoot 'invalid' @() 'Write-Output ''missing result contract'''
     Write-TestCatalog $catalogPath @($invalid)

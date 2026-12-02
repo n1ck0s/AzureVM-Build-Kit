@@ -21,6 +21,8 @@ $script:demoMode = [bool]$Demo
 $script:loading = $true
 $script:worker = $null
 $script:previewJson = $null
+$script:reviewSnapshot = $null
+$script:lastReport = $null
 $script:additionalTags = @{}
 $script:createdUtc = [DateTime]::UtcNow.ToString('o')
 $script:catalog = Import-PackageCatalog -CatalogPath $CatalogPath
@@ -33,7 +35,7 @@ foreach ($name in @('ModeText','ConnectButton','DeviceLogin','ConnectionText','M
     'ResourceGroupBox','SizeBox','SubnetBox','VmNameBox','OperatingSystemBox','ImageBox','AdminBox','PasswordInput','DiskTypeBox','DiskSizeBox',
     'PasswordPanel','SshPanel','SshKeyInput','LoadSshKeyButton','DiskSizeLabel',
     'EnvironmentBox','OwnerBox','CatalogButton','CatalogText','RoleBox','RoleDescription','PackagePanel','ReviewButton',
-    'PreviewButton','EstimateButton','EstimateText','ReviewText','ImportButton','ExportButton','DeployButton','LogText','StatusText','BusyBar')) {
+    'PreviewButton','EstimateButton','EstimateText','ReviewText','ImportButton','ExportButton','DeployButton','OpenReportButton','LogText','StatusText','BusyBar')) {
     $script:ui[$name] = $script:window.FindName($name)
     if (-not $script:ui[$name]) { throw "Missing UI control: $name" }
 }
@@ -58,6 +60,7 @@ function Update-Buttons {
 }
 function Clear-Preview {
     $script:previewJson = $null
+    $script:reviewSnapshot = $null
     $script:ui.EstimateText.Text = if ($script:demoMode) { 'Live prices and subscription quotas are available in connected mode.' } else { '' }
     Update-Buttons
 }
@@ -115,6 +118,10 @@ $script:timer.Add_Tick({
         & $finished.Done ($result | Select-Object -Last 1)
     } catch { Clear-Preview; Show-Failure $_ }
     finally {
+        if ($finished.Data.ReportFile) {
+            $script:lastReport = $finished.Data.ReportFile
+            $script:ui.OpenReportButton.IsEnabled = $true
+        }
         if ($finished.Data.AdminPassword) { $finished.Data.AdminPassword.Dispose(); $finished.Data.Remove('AdminPassword') }
         $finished.PowerShell.Dispose()
     }
@@ -480,11 +487,12 @@ $script:ui.PreviewButton.Add_Click({
             $context = Get-BuilderContext -SubscriptionId $Data.Plan.SubscriptionId -TenantId $Data.Plan.TenantId
             $preview = Test-BuilderDeployment -Plan $Data.Plan -AdminPassword $Data.AdminPassword -Context $context
             $cost = Get-BuilderRetailEstimate -Plan $Data.Plan
-            [pscustomobject]@{ Plan=$Data.Plan; Preview=$preview; Estimate="$($cost.Summary)`n$($preview.Quota.Summary)" }
+            [pscustomobject]@{ Plan=$Data.Plan; Preview=$preview; Cost=$cost; CheckedUtc=[datetimeoffset]::UtcNow; Estimate="$($cost.Summary)`n$($preview.Quota.Summary)" }
         } @{ Plan=$plan; AdminPassword=$password } {
             param($Result)
             if (-not $Result.Preview.Valid) { throw 'Azure validation did not pass.' }
             $script:previewJson = $Result.Plan | ConvertTo-Json -Depth 12 -Compress
+            $script:reviewSnapshot = @{ CheckedUtc=$Result.CheckedUtc; Cost=$Result.Cost; Quota=$Result.Preview.Quota }
             $script:ui.EstimateText.Text = $Result.Estimate
             $script:ui.ReviewText.Text = (Get-PlanReview $Result.Plan) + "`n`nAZURE WHAT-IF`n" + $Result.Preview.Summary
             Add-Activity 'Azure validation and preview completed. The reviewed build can now be deployed.'
@@ -504,19 +512,29 @@ $script:ui.DeployButton.Add_Click({
             'Deploy reviewed build', 'YesNo', 'Question', 'No')
         if ($answer -ne 'Yes') { return }
         $password = Get-PreviewPassword $plan
+        $snapshot = $script:reviewSnapshot
+        $snapshot.ApprovedUtc = [datetimeoffset]::UtcNow
+        $script:lastReport = $null
+        $script:ui.OpenReportButton.IsEnabled = $false
         Clear-Preview
         $script:ui.MainTabs.SelectedIndex = 3
         Start-BuilderTask 'Deploying server and applications; keep this window open' {
             param($Data)
-            $context = Get-BuilderContext -SubscriptionId $Data.Plan.SubscriptionId -TenantId $Data.Plan.TenantId
             $logger = { param($Message); $Data.LogQueue.Enqueue([string]$Message) }
-            Invoke-BuilderDeployment -Plan $Data.Plan -AdminPassword $Data.AdminPassword -Context $context -Catalog $Data.Catalog -Log $logger -Confirm:$false
-        } @{ Plan=$plan; AdminPassword=$password; Catalog=$script:catalog } {
+            $saved = { param($Path); $Data.ReportFile = $Path }
+            Invoke-BuilderDeployment -Plan $Data.Plan -AdminPassword $Data.AdminPassword -Catalog $Data.Catalog -ReviewSnapshot $Data.Snapshot -Log $logger -OnReportSaved $saved -Confirm:$false
+        } @{ Plan=$plan; AdminPassword=$password; Catalog=$script:catalog; Snapshot=$snapshot; ReportFile=$null } {
             param($Result)
             $script:ui.PasswordInput.Clear()
-            Add-Activity ($Result | ConvertTo-Json -Depth 12)
+            Add-Activity "Deployment $($Result.DeploymentName) completed."
             $script:ui.StatusText.Text = if ($Result.RebootRequired) { 'Build completed. A controlled reboot is required.' } else { 'Build completed successfully.' }
         }
+    } catch { Show-Failure $_ }
+})
+$script:ui.OpenReportButton.Add_Click({
+    try {
+        if (-not $script:lastReport -or -not [IO.File]::Exists($script:lastReport)) { throw 'The report file is no longer available at its saved location.' }
+        Start-Process -FilePath $script:lastReport -ErrorAction Stop
     } catch { Show-Failure $_ }
 })
 foreach ($name in 'VmNameBox','AdminBox','SshKeyInput','DiskSizeBox','EnvironmentBox','OwnerBox') {
@@ -629,6 +647,7 @@ if ($SmokeTest) {
     Start-BuilderTask 'Checking asynchronous GUI worker' {
         param($Data)
         Get-Command 'Missing-OptionalBuilderTestCommand' -ErrorAction Ignore
+        $Data.ReportFile = 'synthetic-report.html'
         $Data.LogQueue.Enqueue('Offline background worker completed.')
         [pscustomobject]@{ Value = $Data.Value }
     } @{ Value = 'worker-ok' } { param($Result); $script:smokeWorkerValue = $Result.Value }
@@ -642,6 +661,9 @@ if ($SmokeTest) {
     }
     $script:timer.Stop()
     if ($script:worker -or $script:smokeWorkerValue -ne 'worker-ok') { throw 'Asynchronous GUI worker did not complete correctly.' }
+    if (-not $script:ui.OpenReportButton.IsEnabled -or $script:lastReport -ne 'synthetic-report.html') { throw 'Activity did not receive the report path from its worker.' }
+    $script:lastReport = $null
+    $script:ui.OpenReportButton.IsEnabled = $false
     $script:window.Show()
     $script:window.UpdateLayout()
     if ($ScreenshotPath) {

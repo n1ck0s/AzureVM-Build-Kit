@@ -6,6 +6,10 @@ $core = Import-Module (Join-Path $PSScriptRoot '../Modules/ServerBuilder.Core.ps
 $packages = Import-Module (Join-Path $PSScriptRoot '../Modules/ServerBuilder.Packages.psm1') -Force -PassThru
 $catalog = Import-PackageCatalog -CatalogPath (Join-Path $PSScriptRoot '../Catalog/catalog.json')
 $script:Passed = 0
+$testReportRoot = Join-Path ([IO.Path]::GetTempPath()) ('AzVmKit-Reports-' + [guid]::NewGuid().ToString('N'))
+$PSDefaultParameterValues = $PSDefaultParameterValues.Clone()
+$PSDefaultParameterValues['Invoke-BuilderDeployment:ReportDirectory'] = $testReportRoot
+try {
 function Assert-True([bool]$Condition, [string]$Description) {
     if (-not $Condition) { throw "FAIL: $Description" }
     $script:Passed++
@@ -45,8 +49,31 @@ function Assert-Throws([scriptblock]$Action, [string]$Pattern, [string]$Descript
     function script:Get-AzVMImage { [CmdletBinding()]param($Location,$PublisherName,$Offer,$Skus,$Version,$DefaultProfile) $script:State.Reads++; $script:State.ImageArguments = @{} + $PSBoundParameters; $script:State.Image }
     function script:Test-AzResourceGroupDeployment { [CmdletBinding()]param($ResourceGroupName,$TemplateFile,$TemplateParameterObject,$Mode,$DefaultProfile) $script:State.Reads++; $script:State.ValidationArguments = @{} + $PSBoundParameters; $script:State.Validation }
     function script:Get-AzResourceGroupDeploymentWhatIfResult { [CmdletBinding()]param($ResourceGroupName,$TemplateFile,$TemplateParameterObject,$Mode,$DefaultProfile,$ResultFormat) $script:State.Reads++; $script:State.WhatIfArguments = @{} + $PSBoundParameters; [pscustomobject]@{ Changes = $script:State.Changes; Error = $null } }
-    function script:New-AzResourceGroupDeployment { [CmdletBinding()]param($Name,$ResourceGroupName,$TemplateFile,$TemplateParameterObject,$Mode,$DefaultProfile) $script:State.Writes++; $script:State.DeploymentArguments = @{} + $PSBoundParameters; [pscustomobject]@{ ProvisioningState = 'Succeeded' } }
-    function script:Get-AzVM { [CmdletBinding()]param($ResourceGroupName,$Name,[switch]$Status,$DefaultProfile) $script:State.Reads++; [pscustomobject]@{ VMAgent = @{ Statuses = @(@{ Code = 'ProvisioningState/succeeded' }) } } }
+    function script:New-AzResourceGroupDeployment {
+        [CmdletBinding()]param($Name,$ResourceGroupName,$TemplateFile,$TemplateParameterObject,$Mode,$DefaultProfile)
+        $script:State.Writes++; $script:State.DeploymentArguments = @{} + $PSBoundParameters
+        if ($script:State.ArmFailure) { throw 'Simulated ARM failure: token=REPORT-CANARY-ARM' }
+        [pscustomobject]@{ ProvisioningState = 'Succeeded'; Outputs=@{
+            subnetId=@{Value=$TemplateParameterObject.subnetId}; privateIpAddress=@{Value='10.10.2.7'}
+            unrelated=@{Value='Bearer REPORT-CANARY-OUTPUT'}
+        } }
+    }
+    function script:Invoke-AzRestMethod {
+        [CmdletBinding()]param($Method,$Path,$DefaultProfile)
+        $items = @(
+            @{properties=@{provisioningOperation='Create';provisioningState='Succeeded';targetResource=@{id=$script:State.Changes[1].ResourceId}}}
+            @{properties=@{provisioningOperation='Read';provisioningState='Succeeded';targetResource=@{id=$script:State.Changes[0].ResourceId}}}
+        )
+        @{StatusCode=200;Content=(@{value=$items} | ConvertTo-Json -Depth 6)}
+    }
+    function script:Get-AzVM {
+        [CmdletBinding()]param($ResourceGroupName,$Name,[switch]$Status,$DefaultProfile)
+        $script:State.Reads++
+        if ($Status) { return [pscustomobject]@{ VMAgent=@{Statuses=@(@{Code='ProvisioningState/succeeded'})} } }
+        @{ Id=$script:State.Changes[0].ResourceId; Location='australiaeast'; HardwareProfile=@{VmSize='Standard_D2s_v5'}
+           StorageProfile=@{ImageReference=@{ExactVersion='2026.12.01'}; OsDisk=@{DiskSizeGB=128; ManagedDisk=@{StorageAccountType='Premium_LRS'}}}
+           OsProfile=@{AdminUsername='REPORT-CANARY-ADMIN';SshPublicKeys='REPORT-CANARY-SSH'} }
+    }
     function script:Invoke-AzVMRunCommand { [CmdletBinding()]param($ResourceGroupName,$VMName,$CommandId,$ScriptString,$DefaultProfile) $script:State.Writes++; $script:State.CommandId = $CommandId; [pscustomobject]@{ Value = @([pscustomobject]@{ Message = $script:State.RunOutput }) } }
 } $core $packages
 
@@ -70,7 +97,7 @@ function Reset-Fixtures {
             @{ Name = 'PremiumIO'; Value = 'True' }, @{ Name = 'vCPUs'; Value = '2' }, @{ Name = 'MemoryGB'; Value = '8' }
         )
         $script:State = @{
-            Reads = 0; Writes = 0; PackageFailure = $false; UsageDenied = $false; Resources = @(); Validation = @()
+            Reads = 0; Writes = 0; PackageFailure = $false; ArmFailure = $false; UsageDenied = $false; Resources = @(); Validation = @()
             Image = [pscustomobject]@{ HyperVGeneration = 'V2'; Architecture = 'x64'; OSDiskImage = @{ SizeInGb = 127 } }
             Skus = @([pscustomobject]@{ Name = 'Standard_D2s_v5'; Family = 'standardDSv5Family'; ResourceType = 'virtualMachines'; Locations = @('australiaeast'); Capabilities = $caps; Restrictions = @() })
             Usage = @(
@@ -156,19 +183,39 @@ Reset-Fixtures
 Assert-Throws { Test-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context } 'did not confirm' 'An incomplete what-if response is rejected'
 
 Reset-Fixtures
+$reportCount = @(Get-ChildItem -LiteralPath $testReportRoot -Directory -ErrorAction SilentlyContinue).Count
 Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -WhatIf
+Assert-True (@(Get-ChildItem -LiteralPath $testReportRoot -Directory -ErrorAction SilentlyContinue).Count -eq $reportCount) 'WhatIf does not publish a deployment report'
 Assert-True ((& $module { $script:State.Reads + $script:State.Writes }) -eq 0) 'WhatIf makes no Azure calls'
 & $module { $script:State.PackageFailure = $true }
 Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -Confirm:$false } 'hash mismatch' 'Package tampering stops deployment before writes'
 Assert-True ((& $module { $script:State.Writes }) -eq 0) 'Package failure leaves Azure untouched'
 Reset-Fixtures
-$result = Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -Confirm:$false
+$snapshot = @{ CheckedUtc=[datetimeoffset]::UtcNow; ApprovedUtc=[datetimeoffset]::UtcNow; Cost=@{Currency='USD'; Hours=730; TotalMonthly=103.25; Summary='REPORT-CANARY-COST'}
+    Quota=@{Status='Unknown'; RequiredCores=2; RegionalUsed=8; RegionalLimit=10; Summary='REPORT-CANARY-QUOTA'} }
+$result = Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -ReviewSnapshot $snapshot -Confirm:$false
+$jsonPath = Join-Path (Split-Path $result.ReportPath) 'build.json'
+$built = Get-Content -LiteralPath $jsonPath -Raw | ConvertFrom-Json
+Assert-True ((Test-Path -LiteralPath $result.ReportPath) -and $built.Outcome -eq 'Succeeded' -and $built.DeploymentId.EndsWith($result.DeploymentName)) 'A successful deployment publishes a matched HTML/JSON pair with its ARM ID'
+Assert-True ($built.Infrastructure.PrivateIp -eq '10.10.2.7' -and $built.Infrastructure.SubnetId -eq $subnetId -and $built.Infrastructure.ImageVersion -eq '2026.12.01' -and $built.Infrastructure.DiskGiB -eq 128 -and $built.Target.DiskGiB -eq 127) 'Azure observations and requested settings stay distinct'
+$html = [IO.File]::ReadAllText($result.ReportPath)
+Assert-True ($html.Contains($built.BuildId) -and $html.Contains('10.10.2.7') -and $html.Contains('103.25') -and $html.Contains('2026.12.01')) 'HTML includes the same build, observations and approved estimate as JSON'
+Assert-True ($built.ApprovedReview.TotalMonthly -eq 103.25 -and $built.ApprovedReview.RegionalUsed -eq 8 -and $null -eq $built.ApprovedReview.FamilyLimit -and $built.ApprovedReview.ApprovedUtc) 'The approved cost and quota snapshot preserves numeric values, time and unknowns'
 Assert-True ($result.ProvisioningState -eq 'Succeeded' -and $result.RebootRequired) 'Successful guest result is returned with reboot requirement'
 Assert-True ((& $module { $script:State.Writes }) -eq 2) 'Deployment and guest command each execute once'
 Assert-True ((& $module { $script:State.CommandId }) -eq 'RunPowerShellScript') 'Windows applications still use PowerShell guest execution'
 Reset-Fixtures
 & $module { $script:State.RunOutput = 'Execution completed without a structured package result.' }
-Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -Confirm:$false } 'could not be verified' 'Missing guest marker is not reported as success'
+$saved = @{}
+$onSaved = { param($Path); $saved.Path = $Path }
+Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -Confirm:$false -OnReportSaved $onSaved } 'could not be verified' 'Missing guest marker is not reported as success'
+$partial = Get-Content -LiteralPath (Join-Path (Split-Path $saved.Path) 'build.json') -Raw | ConvertFrom-Json
+Assert-True ($partial.Outcome -eq 'Partially completed' -and $partial.Infrastructure.VmState -eq 'Created' -and $partial.Packages[0].Status -eq 'Unverified' -and $null -eq $partial.RebootRequired) 'Unconfirmed guest result cannot claim installation or reboot status'
+Reset-Fixtures
+& $module { $script:State.ArmFailure = $true }
+Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -Confirm:$false -OnReportSaved $onSaved } 'Simulated ARM failure' 'ARM failure is preserved alongside the saved report'
+$partial = Get-Content -LiteralPath (Join-Path (Split-Path $saved.Path) 'build.json') -Raw | ConvertFrom-Json
+Assert-True ($partial.Outcome -eq 'Partially completed' -and $partial.Infrastructure.VmState -eq 'Unverified' -and $partial.ConfirmedResources.Count -eq 1 -and $partial.ConfirmedResources[0] -match 'networkInterfaces') 'Partial ARM operations identify only verified resources'
 Reset-Fixtures
 & $module { $script:State.RunOutput += "`n" + $script:State.RunOutput }
 Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -Confirm:$false } 'ambiguous' 'Multiple guest markers are rejected'
@@ -227,6 +274,10 @@ Assert-True ($linuxDeploymentArguments.TemplateFile -match 'linux-vm\.json$' -an
 Assert-True ((& $module { $script:State.CommandId }) -eq 'RunShellScript') 'Ubuntu application installation uses RunShellScript'
 Assert-True ((& $module { $script:State.PackageResolveOs -eq 'Linux' -and $script:State.PackageScriptOs -eq 'Linux' })) 'Linux package compatibility and script generation are selected explicitly'
 Assert-True ((& $module { $script:State.Writes }) -eq 2) 'Ubuntu creates resources once and invokes packages once'
+& $module { $script:State.RunOutput = 'ASB_RESULT:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('{"success":false,"rebootRequired":false,"packages":[{"id":"ubuntu-base-tools","status":"failed","exitCode":23,"message":"-----BEGIN PRIVATE KEY----- REPORT-CANARY-GUEST"},{"id":"nginx","status":"skipped","token":"REPORT-CANARY-TOKEN"}]}')) }
+Assert-Throws { Invoke-BuilderDeployment -Plan $linuxPlan -Context $context -Catalog $catalog -Confirm:$false -OnReportSaved $onSaved } 'packages failed' 'Verified guest failure still propagates to the GUI'
+$partial = Get-Content -LiteralPath (Join-Path (Split-Path $saved.Path) 'build.json') -Raw | ConvertFrom-Json
+Assert-True ($partial.Outcome -eq 'Partially completed' -and ($partial.Packages.Status -join ',') -eq 'failed,skipped' -and $partial.Packages[0].ExitCode -eq 23 -and $partial.GuestLogDirectory -eq '/var/log/azure-server-builder') 'Partial build preserves package order, exit code and diagnostic location'
 Reset-LinuxFixtures
 Invoke-BuilderDeployment -Plan $linuxPlan -Context $context -Catalog $catalog -WhatIf
 Assert-True ((& $module { $script:State.Reads + $script:State.Writes }) -eq 0) 'Ubuntu WhatIf makes no Azure calls'
@@ -291,5 +342,24 @@ $selectedContext = Get-BuilderContext -SubscriptionId $subscription -TenantId $t
 Assert-True ($selectedContext.Subscription.Id -eq $subscription -and $selectedContext.Tenant.Id -eq $tenant) 'Context selection uses the chosen subscription and tenant'
 Assert-True ((& $module { $script:State.InitializeCalls }) -eq 2) 'Each fresh worker context initializes Azure modules'
 
-Write-Output "PASS: $script:Passed Azure adapter checks (offline mocks; no Azure authentication or resources)."
-Remove-Module $module.Name -Force
+$reports = @(Get-ChildItem -LiteralPath $testReportRoot -File -Recurse)
+Assert-True ($reports.Count -gt 0 -and @($reports | Where-Object Name -eq 'build.json').Count * 2 -eq $reports.Count) 'Every deployment attempt publishes both formats'
+foreach ($file in $reports) {
+    $body = [IO.File]::ReadAllText($file.FullName)
+    Assert-True ($body -notmatch 'REPORT-CANARY|asboperator|OfflineTestOnly|ssh-ed25519|AAAAC3Nza|PRIVATE KEY|adminUsername|adminPassword|SshPublicKey|AccessToken|ConnectionString') "Sensitive data is absent from $($file.Name)"
+}
+Reset-Fixtures
+# A file cannot be used as a directory; exercise report I/O failure without changing ACLs.
+$unwritable = $reports[0].FullName
+$withoutReport = Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -ReportDirectory $unwritable -Confirm:$false 3>$null
+Assert-True ($withoutReport.ProvisioningState -eq 'Succeeded' -and $null -eq $withoutReport.ReportPath) 'Report I/O failure preserves successful deployment status'
+& $module { $script:State.PackageFailure = $true }
+Assert-Throws { Invoke-BuilderDeployment -Plan $plan -AdminPassword $password -Context $context -Catalog $catalog -ReportDirectory $unwritable -Confirm:$false 3>$null } 'Package hash mismatch' 'Report I/O failure also preserves the underlying build failure'
+Write-Output "PASS: $script:Passed Azure adapter and reporting checks (offline mocks; no Azure authentication or resources)."
+} finally {
+    $resolved = [IO.Path]::GetFullPath($testReportRoot)
+    if ([IO.Path]::GetDirectoryName($resolved) -ieq [IO.Path]::GetTempPath().TrimEnd('\','/') -and [IO.Path]::GetFileName($resolved) -match '^AzVmKit-Reports-[0-9a-f]{32}$' -and [IO.Directory]::Exists($resolved)) {
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
+    Remove-Module $module.Name -Force
+}

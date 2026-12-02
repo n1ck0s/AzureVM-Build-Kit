@@ -3,6 +3,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $script:requiredAzModules = @('Az.Accounts', 'Az.Resources', 'Az.Compute', 'Az.Network')
 . (Join-Path $PSScriptRoot 'ServerBuilder.Estimates.ps1')
+. (Join-Path $PSScriptRoot 'ServerBuilder.Reporting.ps1')
 
 function Get-BuilderTemplatePath {
     param([Parameter(Mandatory)]$Plan)
@@ -271,7 +272,8 @@ function Read-BuilderPackageResult {
     param(
         [Parameter(Mandatory)]$RunCommandResult,
         [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$ExpectedIds,
-        [ValidateSet('Windows','Linux')][string]$OsType = 'Windows'
+        [ValidateSet('Windows','Linux')][string]$OsType = 'Windows',
+        $Report
     )
     $guestLogPath = Get-BuilderGuestLogPath -OsType $OsType
     $messages = @((Get-BuilderValue $RunCommandResult 'Value' @()) | ForEach-Object { [string](Get-BuilderValue $_ 'Message' '') }) -join "`n"
@@ -283,18 +285,27 @@ function Read-BuilderPackageResult {
         $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($markers[0].Groups[1].Value))
         $result = ConvertFrom-Json -InputObject $json -ErrorAction Stop
     } catch { throw 'The VM exists, but its application installation result is invalid. Inspect the guest installation log.' }
+    $packages = @(Get-BuilderValue $result 'packages' @())
+    $verified = (Get-BuilderValue $result 'success') -is [bool] -and (Get-BuilderValue $result 'rebootRequired') -is [bool] -and $packages.Count -eq $ExpectedIds.Count
+    for ($i = 0; $verified -and $i -lt $packages.Count; $i++) {
+        $state = Get-BuilderValue $packages[$i] 'status'
+        $verified = (Get-BuilderValue $packages[$i] 'id') -ceq $ExpectedIds[$i] -and $state -cin @('succeeded','failed','skipped') -and (-not $result.success -or $state -ceq 'succeeded')
+    }
+    if ($Report -and $verified) {
+        $Report.RebootRequired = $result.rebootRequired
+        for ($i = 0; $i -lt $packages.Count; $i++) {
+            $Report.Packages[$i].Status = $packages[$i].status
+            $code = Get-BuilderValue $packages[$i] 'exitCode'
+            if (($code -is [int] -or $code -is [long]) -and $code -ge [int]::MinValue -and $code -le [int]::MaxValue) { $Report.Packages[$i].ExitCode = [int]$code }
+        }
+    }
     if ((Get-BuilderValue $result 'success') -isnot [bool] -or (Get-BuilderValue $result 'success') -ne $true) {
         throw "The VM was created, but one or more application packages failed. Inspect $guestLogPath on the VM. Existing Azure resources have been retained for diagnosis."
     }
-    $packages = @(Get-BuilderValue $result 'packages' @())
     if ((Get-BuilderValue $result 'rebootRequired') -isnot [bool] -or $packages.Count -ne $ExpectedIds.Count) {
         throw 'The VM exists, but its application result is incomplete. Inspect the guest installation log.'
     }
-    for ($index = 0; $index -lt $ExpectedIds.Count; $index++) {
-        if ((Get-BuilderValue $packages[$index] 'id') -ne $ExpectedIds[$index] -or (Get-BuilderValue $packages[$index] 'status') -ne 'succeeded') {
-            throw 'The VM exists, but its application result does not confirm every requested package. Inspect the guest installation log.'
-        }
-    }
+    if (-not $verified) { throw 'The VM exists, but its application result does not confirm every requested package. Inspect the guest installation log.' }
     return $result
 }
 
@@ -303,28 +314,68 @@ function Invoke-BuilderDeployment {
     param(
         [Parameter(Mandatory)]$Plan,
         [AllowNull()][securestring]$AdminPassword,
-        [Parameter(Mandatory)]$Context,
+        $Context,
         [Parameter(Mandatory)]$Catalog,
-        [scriptblock]$Log = { param($Message) Write-Verbose $Message }
+        [scriptblock]$Log = { param($Message) Write-Verbose $Message },
+        [string]$ReportDirectory = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'AzureVMBuildKit/Reports'),
+        $ReviewSnapshot,
+        [scriptblock]$OnReportSaved
     )
     if (-not $PSCmdlet.ShouldProcess("$($Plan.SubscriptionId)/$($Plan.ResourceGroupName)/$($Plan.VmName)", 'Create an Azure VM, NIC, NSG and disk, then install selected packages')) { return }
+    $report = New-BuilderReport $Plan $ReviewSnapshot
+    $reportPath = $null
+    try {
+        if (-not $Context) {
+            $report.Stage = 'Azure context selection'
+            $Context = Get-BuilderContext -SubscriptionId $Plan.SubscriptionId -TenantId $Plan.TenantId
+        }
+        $result = Invoke-BuilderDeploymentSteps $Plan $AdminPassword $Context $Catalog $Log $report
+        $report.Outcome = 'Succeeded'
+        $report.Stage = 'Complete'
+    } catch {
+        if ($report.Stage -eq 'ARM deployment') { Set-BuilderArmEvidence $report $Plan $Context $null }
+        if ($report.Infrastructure.VmState -eq 'Created' -or $report.ConfirmedResources.Count) { $report.Outcome = 'Partially completed' }
+        throw
+    } finally {
+        # A disk error must not hide a deployment error or invite a repeat deployment.
+        try {
+            $reportPath = Save-BuilderReport $report $ReportDirectory
+            if ($OnReportSaved) { & $OnReportSaved $reportPath | Out-Null }
+            & $Log "As-built report saved to $reportPath" | Out-Null
+        } catch { Write-Warning "Could not finish publishing the as-built report. Check the report directory: $ReportDirectory" -WarningAction Continue }
+    }
+    $result | Add-Member -NotePropertyName ReportPath -NotePropertyValue $reportPath -PassThru
+}
+
+function Invoke-BuilderDeploymentSteps($Plan, $AdminPassword, $Context, $Catalog, $Log, $Report) {
+    $Report.Stage = 'Package validation'
     & $Log 'Checking the current Azure target and package hashes.' | Out-Null
     $osType = Get-BuildOsType -Plan $Plan
     $roles = @(Get-BuilderValue $Catalog 'Roles' @() | Where-Object { $_.id -eq $Plan.RoleId })
     if ($roles.Count -ne 1) { throw 'The selected server role is missing or ambiguous in this catalog.' }
     if ((Get-PackageOsType -Package $roles[0]) -ne $osType) { throw 'The selected server role is incompatible with the operating system in the build plan.' }
     # Prepare and hash-verify packages before any resource is created.
-    $expectedPackageIds = @(Resolve-BuildPackages -Catalog $Catalog -PackageIds @($Plan.PackageIds) -OsType $osType | ForEach-Object Id)
+    $resolved = @(Resolve-BuildPackages -Catalog $Catalog -PackageIds @($Plan.PackageIds) -OsType $osType)
+    $expectedPackageIds = @($resolved | ForEach-Object Id)
+    $Report.Packages = @(foreach ($package in $resolved) {
+        [ordered]@{ Id=Get-ReportText $package.id '^[a-z][a-z0-9-]{0,31}$'; CatalogVersion=Get-ReportText $package.version; Status='Not started'; ExitCode=$null }
+    })
     $guestScript = New-PackageInstallScript -Catalog $Catalog -PackageIds @($Plan.PackageIds) -OsType $osType
+    $Report.Stage = 'Azure preflight'
     $preflight = Test-BuilderDeployment -Plan $Plan -AdminPassword $AdminPassword -Context $Context
     & $Log $preflight.Quota.Summary | Out-Null
     $parameters = New-BuildParameters -Plan $Plan -AdminPassword $AdminPassword
     $deploymentName = 'asb-{0}-{1}' -f $Plan.VmName, [guid]::NewGuid().ToString('N').Substring(0,12)
     & $Log "Creating VM '$($Plan.VmName)' in '$($Plan.Location)'. Deployment: $deploymentName" | Out-Null
+    $Report.DeploymentId = "/subscriptions/$($Plan.SubscriptionId)/resourceGroups/$($Plan.ResourceGroupName)/providers/Microsoft.Resources/deployments/$deploymentName"
+    $Report.Stage = 'ARM deployment'
+    $Report.Infrastructure.VmState = 'Unverified'
     $deployment = New-AzResourceGroupDeployment -Name $deploymentName -ResourceGroupName $Plan.ResourceGroupName -TemplateFile (Get-BuilderTemplatePath -Plan $Plan) -TemplateParameterObject $parameters -Mode Incremental -DefaultProfile $Context -ErrorAction Stop
     if ($deployment.ProvisioningState -ne 'Succeeded') { throw "Azure deployment '$deploymentName' did not succeed. Inspect its deployment history; partial resources are retained." }
+    Set-BuilderArmEvidence $Report $Plan $Context $deployment
     $packageResult = [pscustomobject]@{ success = $true; rebootRequired = $false; packages = @() }
     if (@($Plan.PackageIds).Count -gt 0) {
+        $Report.Stage = 'Guest agent readiness'
         & $Log 'Waiting for the Azure VM agent before installing applications.' | Out-Null
         $ready = $false
         for ($attempt = 0; $attempt -lt 30; $attempt++) {
@@ -338,8 +389,10 @@ function Invoke-BuilderDeployment {
         $guestLogPath = Get-BuilderGuestLogPath -OsType $osType
         $commandId = if ($osType -eq 'Linux') { 'RunShellScript' } else { 'RunPowerShellScript' }
         & $Log "Installing selected application packages. Guest logs are in $guestLogPath." | Out-Null
+        $Report.Stage = 'Application installation'
+        foreach ($entry in $Report.Packages) { $entry.Status = 'Unverified' }
         $runResult = Invoke-AzVMRunCommand -ResourceGroupName $Plan.ResourceGroupName -VMName $Plan.VmName -CommandId $commandId -ScriptString $guestScript -DefaultProfile $Context -ErrorAction Stop
-        $packageResult = Read-BuilderPackageResult -RunCommandResult $runResult -ExpectedIds $expectedPackageIds -OsType $osType
+        $packageResult = Read-BuilderPackageResult -RunCommandResult $runResult -ExpectedIds $expectedPackageIds -OsType $osType -Report $Report
     }
     & $Log 'VM deployment and selected package installation completed.' | Out-Null
     [pscustomobject]@{

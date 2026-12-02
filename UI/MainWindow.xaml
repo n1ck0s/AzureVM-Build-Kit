@@ -98,7 +98,7 @@
         </TabItem>
         <TabItem Header="Activity">
           <Grid Margin="22,20"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-            <TextBlock Text="Build activity" Style="{StaticResource Section}"/>
+            <DockPanel Margin="0,0,0,10"><Button x:Name="OpenReportButton" DockPanel.Dock="Right" Content="Open build report" IsEnabled="False"/><TextBlock Text="Build activity" Style="{StaticResource Section}"/></DockPanel>
             <TextBox Grid.Row="1" x:Name="LogText" IsReadOnly="True" AcceptsReturn="True" FontFamily="Consolas" FontSize="12" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Background="#10243A" Foreground="#DCE7F3" BorderThickness="0" Margin="0"/>
           </Grid>
         </TabItem>

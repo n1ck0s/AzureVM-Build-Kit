@@ -205,12 +205,16 @@ try {
             $rebootRequired = $rebootRequired -or $packageResult.RebootRequired
             $message = [string]$packageResult.Message
             Write-Output $message
-            $results.Add([pscustomobject]@{ id = $item.id; status = 'succeeded'; message = $message })
+            $entry = [ordered]@{ id = $item.id; status = 'succeeded'; message = $message }
+            if ($packageResult.PSObject.Properties['ExitCode'] -and $packageResult.ExitCode -is [int]) { $entry.exitCode = $packageResult.ExitCode }
+            $results.Add([pscustomobject]$entry)
         }
         catch {
             $success = $false
             Write-Output ('FAILED ' + $item.id + ': ' + $_.Exception.Message)
-            $results.Add([pscustomobject]@{ id = $item.id; status = 'failed'; message = $_.Exception.Message })
+            $entry = [ordered]@{ id = $item.id; status = 'failed'; message = $_.Exception.Message }
+            if ($_.Exception.Data['ExitCode'] -is [int]) { $entry.exitCode = $_.Exception.Data['ExitCode'] }
+            $results.Add([pscustomobject]$entry)
         }
     }
 }
@@ -230,7 +234,9 @@ finally {
     $compactResults = @($results.ToArray() | ForEach-Object {
         $shortMessage = [string]$_.message
         if ($shortMessage.Length -gt 32) { $shortMessage = $shortMessage.Substring(0,32) }
-        [pscustomobject]@{ id = $_.id; status = $_.status; message = $shortMessage }
+        $entry = [ordered]@{ id = $_.id; status = $_.status; message = $shortMessage }
+        if ($_.PSObject.Properties['exitCode']) { $entry.exitCode = $_.exitCode }
+        [pscustomobject]$entry
     })
     $summary = [ordered]@{ success = $success; rebootRequired = $rebootRequired; packages = $compactResults }
     $summaryJson = ConvertTo-Json -InputObject $summary -Depth 8 -Compress
@@ -352,6 +358,7 @@ def main():
                 if not success:
                     results.append({"id": item["id"], "status": "skipped", "message": "Earlier package failed."})
                     continue
+                code = None
                 try:
                     content = base64.b64decode(item["content"], validate=True)
                     if hashlib.sha256(content).hexdigest().lower() != item["sha256"].lower():
@@ -377,10 +384,13 @@ def main():
                     if not isinstance(package_result, dict) or type(package_result.get("rebootRequired")) is not bool or not isinstance(package_result.get("message"), str):
                         raise RuntimeError("Package result requires boolean rebootRequired and string message.")
                     reboot_required = reboot_required or package_result["rebootRequired"]
-                    results.append({"id": item["id"], "status": "succeeded", "message": package_result["message"]})
+                    results.append({"id": item["id"], "status": "succeeded", "message": package_result["message"], "exitCode": code})
                 except Exception as error:
                     success = False
-                    results.append({"id": item["id"], "status": "failed", "message": str(error)})
+                    entry = {"id": item["id"], "status": "failed", "message": str(error)}
+                    if code is not None:
+                        entry["exitCode"] = code
+                    results.append(entry)
     except Exception as error:
         success = False
         error_message = str(error)
@@ -400,7 +410,7 @@ def main():
                 success = False
                 full_result["success"] = False
                 print("Could not save package result log: " + str(error), flush=True)
-        compact = [{"id": entry["id"], "status": entry["status"], "message": entry["message"][:32]} for entry in results]
+        compact = [dict(entry, message=entry["message"][:32]) for entry in results]
         summary = dict(full_result, packages=compact)
         encoded = base64.b64encode(json.dumps(summary, ensure_ascii=True, separators=(",", ":")).encode("utf-8")).decode("ascii")
         if len(encoded) > 2900:

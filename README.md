@@ -156,6 +156,16 @@ Windows packages execute as SYSTEM using Windows PowerShell 5.1. Ubuntu packages
 
 ## Plans, logs and recovery
 
+### As-built reports
+
+After each confirmed deployment attempt, the kit saves `build.html` and `build.json` together in a new folder under `%LOCALAPPDATA%\AzureVMBuildKit\Reports` on the admin workstation. In **Activity**, select **Open build report** to open the latest report from this session. The HTML file is self-contained and printable. Use its JSON sibling for automation. Direct callers of `Invoke-BuilderDeployment` can set `-ReportDirectory`. Previews, cancelled confirmations and `-WhatIf` do not create reports.
+
+The report records UTC times, the ARM deployment identifier when submitted, requested configuration, observed infrastructure, and each resolved package's outcome. A failed guest installation after VM creation is recorded as **Partially completed**. A missing guest result leaves package status **Unverified**. After an ARM failure the kit checks the operation history for confirmed resource creations. Fields with unavailable evidence are blank in HTML and null in JSON. The GUI also records the retail estimate and quota snapshot displayed at approval. Exit codes appear when supplied by the package runner. Reports are written when the deployment attempt finishes or raises an error; ending the process can interrupt reporting.
+
+The report schema excludes administrator usernames and passwords, SSH public and private keys, tokens, connection strings, tags, raw parameters, guest output and exception messages. Guest log locations are included for local troubleshooting. Reports contain operational inventory such as subscription and resource IDs, subnet and private IP. Plan exports are a separate format that includes the administrator username and, on Ubuntu, the public key needed to reuse the plan.
+
+### Plans and guest logs
+
 - To import a plan, first connect and select its subscription/tenant, then choose **Import plan**. The required catalogue must be loaded. Windows requires the administrator password again; Ubuntu restores the public key from the plan. Existing schema v1 plans import as Windows. Additional imported tags are preserved and shown in the review.
 - Plan exports contain package IDs; the selected catalogue supplies their versions. Keep the associated Git commit with exported plans.
 - The password remains a `SecureString` for Azure parameters and is not written to the plan, template, guest script or application log. Azure validates its complexity.

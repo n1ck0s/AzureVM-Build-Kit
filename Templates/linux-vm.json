@@ -128,6 +128,7 @@
     }
   ],
   "outputs": {
+    "subnetId": { "type": "string", "value": "[reference(resourceId('Microsoft.Network/networkInterfaces', variables('nicName')), '2024-05-01').ipConfigurations[0].properties.subnet.id]" },
     "vmId": { "type": "string", "value": "[resourceId('Microsoft.Compute/virtualMachines', parameters('vmName'))]" },
     "privateIpAddress": { "type": "string", "value": "[reference(resourceId('Microsoft.Network/networkInterfaces', variables('nicName')), '2024-05-01').ipConfigurations[0].properties.privateIPAddress]" }
   }

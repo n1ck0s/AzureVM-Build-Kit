@@ -119,6 +119,7 @@ check(code == 0 and result["success"] and result["packages"] == [] and waited ==
 code, result, logs, waited = run([package("failure", "false\n" + marker()), package("after", marker())])
 check(code == 42 and not result["success"], "Nonzero Bash command fails the build")
 check([item["status"] for item in result["packages"]] == ["failed", "skipped"], "A failed package prevents subsequent execution")
+check(result["packages"][0]["exitCode"] == 1 and "exitCode" not in result["packages"][1], "Only executed packages report a process exit code")
 check(len(list(logs.glob("*.log"))) == 1, "Skipped packages are not executed")
 
 code, result, _, _ = run([package("pipeline", "false | cat\n" + marker())])

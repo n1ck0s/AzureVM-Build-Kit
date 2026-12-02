@@ -81,9 +81,11 @@ function Get-BuilderCpuQuota {
     param([Parameter(Mandatory)]$Sku, [Parameter(Mandatory)][string]$Location, [Parameter(Mandatory)]$Context)
     $needed = [int]$Sku.Cores
     $family = [string](Get-BuilderValue $Sku 'Family')
+    $snapshot = [ordered]@{ RequiredCores=$needed; Family=$family; RegionalUsed=$null; RegionalLimit=$null; FamilyUsed=$null; FamilyLimit=$null; Status='Unknown'; Summary='' }
     try { $usage = @(Get-AzVMUsage -Location $Location -DefaultProfile $Context -ErrorAction Stop) }
     catch {
-        return [pscustomobject]@{ Status = 'Unknown'; Summary = "vCPU quota unavailable in $Location. Check subscription quota read access and retry. $($_.Exception.Message)" }
+        $snapshot.Summary = "vCPU quota unavailable in $Location. Check subscription quota read access and retry. $($_.Exception.Message)"
+        return [pscustomobject]$snapshot
     }
 
     $status = 'Sufficient'
@@ -98,9 +100,14 @@ function Get-BuilderCpuQuota {
             continue
         }
         $remaining = [Math]::Max(0L, $limit - $used)
+        $key = if ($bucket.Id -eq 'cores') { 'Regional' } else { 'Family' }
+        $snapshot["${key}Used"] = $used
+        $snapshot["${key}Limit"] = $limit
         $outcome = 'sufficient'
         if ($remaining -lt $needed) { $status = 'Insufficient'; $outcome = 'insufficient' }
         "$($bucket.Label) vCPUs · $remaining remaining ($used of $limit used), $needed required · $outcome"
     }
-    [pscustomobject]@{ Status = $status; Summary = ($lines -join [Environment]::NewLine) }
+    $snapshot.Status = $status
+    $snapshot.Summary = $lines -join [Environment]::NewLine
+    [pscustomobject]$snapshot
 }

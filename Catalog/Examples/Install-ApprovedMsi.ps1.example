@@ -33,8 +33,12 @@ try {
     $process = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $arguments -Wait -PassThru
     # 0 = success; 3010 = success, restart required. 1641 means a restart was initiated,
     # which violates this package contract and must not be accepted here.
-    if ($process.ExitCode -notin @(0, 3010)) { throw "MSI failed with exit code $($process.ExitCode). See $installLog" }
-    [pscustomobject]@{ RebootRequired = ($process.ExitCode -eq 3010); Message = 'Pinned MSI installed successfully.' }
+    if ($process.ExitCode -notin @(0, 3010)) {
+        $failure = [Exception]::new("MSI failed with exit code $($process.ExitCode). See $installLog")
+        $failure.Data['ExitCode'] = $process.ExitCode
+        throw $failure
+    }
+    [pscustomobject]@{ RebootRequired = ($process.ExitCode -eq 3010); Message = 'Pinned MSI installed successfully.'; ExitCode = $process.ExitCode }
 }
 finally {
     # Delete only this downloaded installer. Keep the MSI log for diagnostics.
