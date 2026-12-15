@@ -19,9 +19,10 @@
           <TextBlock Text="{Binding Title, RelativeSource={RelativeSource AncestorType=Window}}" Foreground="White" FontSize="25" FontWeight="SemiBold" TextWrapping="Wrap" MaxWidth="146" HorizontalAlignment="Left"/>
           <TextBlock Text="Built by Nick Pylarinos" Foreground="#B8C9DC" TextWrapping="Wrap" Margin="0,8,0,34"/>
           <TextBlock Text="01   Infrastructure" Foreground="White" Margin="0,0,0,20"/>
-          <TextBlock Text="02   Applications" Foreground="White" Margin="0,0,0,20"/>
-          <TextBlock Text="03   Review build" Foreground="White" Margin="0,0,0,20"/>
-          <TextBlock Text="04   Deployment log" Foreground="White" Margin="0,0,0,34"/>
+          <TextBlock Text="02   Data disks" Foreground="White" Margin="0,0,0,20"/>
+          <TextBlock Text="03   Applications" Foreground="White" Margin="0,0,0,20"/>
+          <TextBlock Text="04   Review build" Foreground="White" Margin="0,0,0,20"/>
+          <TextBlock Text="05   Deployment log" Foreground="White" Margin="0,0,0,34"/>
           <Border Background="#1D3852" Padding="12" CornerRadius="6">
             <TextBlock Text="Windows + Ubuntu&#10;Private network&#10;Versioned packages" Foreground="#DCE7F3" LineHeight="24"/>
           </Border>
@@ -75,6 +76,18 @@
             </StackPanel>
             <TextBlock Text="The VM has no public IP. Use your existing Bastion, VPN or private access path. The subnet must provide outbound connectivity for Azure Run Command and package downloads." Foreground="#64748B" TextWrapping="Wrap" Margin="0,4,16,6"/>
           </StackPanel></ScrollViewer>
+        </TabItem>
+        <TabItem Header="Data disks">
+          <Grid Margin="22,16">
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions>
+            <DockPanel><Button x:Name="AddDiskButton" DockPanel.Dock="Right" Content="Add disk" Margin="0"/><TextBlock Text="New managed disks" Style="{StaticResource Section}"/></DockPanel>
+            <TextBlock x:Name="DiskHelp" Grid.Row="1" TextWrapping="Wrap" Foreground="#334155" Margin="0,4,0,18"/>
+            <StackPanel Grid.Row="2" Orientation="Horizontal">
+              <TextBlock Width="48" Text="LUN" Style="{StaticResource Label}"/><TextBlock Width="115" Text="Size (GiB)" Style="{StaticResource Label}"/>
+              <TextBlock Width="185" Text="Storage" Style="{StaticResource Label}"/><TextBlock x:Name="DiskTargetLabel" Style="{StaticResource Label}"/>
+            </StackPanel>
+            <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto"><StackPanel x:Name="DiskRows"/></ScrollViewer>
+          </Grid>
         </TabItem>
         <TabItem Header="Applications">
           <Grid Margin="22,20"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>

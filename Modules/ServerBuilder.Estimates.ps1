@@ -22,7 +22,7 @@ function Get-BuilderRetailRate {
             if ($row.type -ne 'Consumption' -or $row.currencyCode -ne 'USD' -or $row.unitOfMeasure -ne $Unit -or
                 $row.isPrimaryMeterRegion -ne $true -or $row.tierMinimumUnits -ne 0 -or $row.retailPrice -le 0 -or
                 [datetimeoffset]$row.effectiveStartDate -gt [datetimeoffset]::UtcNow) { continue }
-            if (& $Match $row) { [decimal]$row.retailPrice }
+            if (& $Match $row) { [decimal]::Parse([string]$row.retailPrice, [Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture) }
         })
         $distinct = @($rates | Sort-Object -Unique)
         if ($distinct.Count -eq 1) { return $distinct[0] }
@@ -47,32 +47,48 @@ function Get-BuilderRetailEstimate {
         return $row.productName -like 'Virtual Machines * Series'
     }
 
-    # Azure bills managed disks at the smallest tier that holds the requested GiB.
-    $tiers = [ordered]@{ '4'=1; '8'=2; '16'=3; '32'=4; '64'=6; '128'=10; '256'=15; '512'=20; '1024'=30; '2048'=40; '4096'=50 }
-    $capacity = $tiers.Keys | Where-Object { [int]$_ -ge [int]$Plan.OsDiskSizeGB } | Select-Object -First 1
-    switch ($Plan.OsDiskType) {
-        'StandardSSD_LRS' { $prefix = 'E'; $product = 'Standard SSD Managed Disks' }
-        'Premium_LRS'     { $prefix = 'P'; $product = 'Premium SSD Managed Disks' }
-        default { throw "Unsupported OS disk type '$($Plan.OsDiskType)'." }
+    $rates = @{}
+    function Get-DiskQuote($Type, $Size) {
+        # Azure bills managed disks at the smallest tier that holds the requested GiB.
+        $tiers = [ordered]@{ '4'=1; '8'=2; '16'=3; '32'=4; '64'=6; '128'=10; '256'=15; '512'=20; '1024'=30; '2048'=40; '4096'=50; '8192'=60; '16384'=70; '32767'=80 }
+        $capacity = $tiers.Keys | Where-Object { [int]$_ -ge [int]$Size } | Select-Object -First 1
+        switch ($Type) {
+            'StandardSSD_LRS' { $prefix = 'E'; $product = 'Standard SSD Managed Disks' }
+            'Premium_LRS'     { $prefix = 'P'; $product = 'Premium SSD Managed Disks' }
+            default { throw "Unsupported disk type '$($Type)'." }
+        }
+        if (-not $capacity -or $Size -lt 1) { throw 'Unsupported disk capacity for the estimate.' }
+        $tier = "$prefix$($tiers[$capacity]) LRS"
+        if ($rates.ContainsKey($tier)) { return $rates[$tier] }
+        $meter = "$tier Disk"
+        $diskFilter = "$baseFilter and serviceName eq 'Storage' and productName eq '$product' and meterName eq '$meter'"
+        $disk = Get-BuilderRetailRate $diskFilter '1/Month' {
+            param($row)
+            $row.armRegionName -eq $Plan.Location -and $row.productName -eq $product -and $row.skuName -eq $tier -and $row.meterName -eq $meter
+        }
+        $rates[$tier] = @{ Rate=$disk; Tier=$tier; Capacity=$capacity }
+        return $rates[$tier]
     }
-    if (-not $capacity -or $Plan.OsDiskSizeGB -lt 1) { throw 'Unsupported OS disk capacity for the estimate.' }
-    $tier = "$prefix$($tiers[$capacity]) LRS"
-    $meter = "$tier Disk"
-    $diskFilter = "$baseFilter and serviceName eq 'Storage' and productName eq '$product' and meterName eq '$meter'"
-    $disk = Get-BuilderRetailRate $diskFilter '1/Month' {
-        param($row)
-        $row.armRegionName -eq $Plan.Location -and $row.productName -eq $product -and $row.skuName -eq $tier -and $row.meterName -eq $meter
+    $quote = Get-DiskQuote $Plan.OsDiskType $Plan.OsDiskSizeGB
+    $disk = $quote.Rate
+    $tier = $quote.Tier
+    $capacity = $quote.Capacity
+    $dataCost = [decimal]0
+    foreach ($entry in @(Get-BuilderValue $Plan 'DataDisks' @())) {
+        $rate = (Get-DiskQuote $entry.Type $entry.SizeGiB).Rate
+        if ($null -eq $rate) { $dataCost = $null; break }
+        $dataCost += $rate
     }
-
+    $dataText = if ($null -eq $dataCost) { 'unavailable' } else { 'USD {0:N2}' -f $dataCost }
     $compute = $null
     $total = $null
     $computeText = $diskText = $totalText = 'unavailable'
     if ($null -ne $hourly) { $compute = $hourly * 730; $computeText = 'USD {0:N2}' -f $compute }
     if ($null -ne $disk) { $diskText = 'USD {0:N2}' -f $disk }
-    if ($null -ne $compute -and $null -ne $disk) { $total = $compute + $disk; $totalText = 'USD {0:N2}' -f $total }
+    if ($null -ne $compute -and $null -ne $disk -and $null -ne $dataCost) { $total = $compute + $disk + $dataCost; $totalText = 'USD {0:N2}' -f $total }
     [pscustomobject]@{
-        Currency = 'USD'; Hours = 730; HourlyRate = $hourly; ComputeMonthly = $compute; DiskMonthly = $disk; DiskTier = $tier; TotalMonthly = $total
-        Summary = "Monthly retail estimate for $($Plan.VmSize) in $($Plan.Location) · $totalText`n$os compute (730 hours)  $computeText    |    OS disk ($tier, $capacity GiB billed)  $diskText`nPay-as-you-go list prices. Excludes discounts, tax, network and disk operations."
+        Currency = 'USD'; Hours = 730; HourlyRate = $hourly; ComputeMonthly = $compute; DiskMonthly = $disk; DataDiskMonthly = $dataCost; DiskTier = $tier; TotalMonthly = $total
+        Summary = "Monthly retail estimate for $($Plan.VmSize) in $($Plan.Location) · $totalText`n$os compute (730 hours)  $computeText    |    OS disk ($tier, $capacity GiB billed)  $diskText    |    Data disks  $dataText`nPay-as-you-go list prices. Excludes discounts, tax, network and disk operations."
     }
 }
 

@@ -71,10 +71,16 @@ function Assert-Throws([scriptblock]$Action, [string]$Pattern, [string]$Descript
         $script:State.Reads++
         if ($Status) { return [pscustomobject]@{ VMAgent=@{Statuses=@(@{Code='ProvisioningState/succeeded'})} } }
         @{ Id=$script:State.Changes[0].ResourceId; Location='australiaeast'; HardwareProfile=@{VmSize='Standard_D2s_v5'}
-           StorageProfile=@{ImageReference=@{ExactVersion='2026.12.01'}; OsDisk=@{DiskSizeGB=128; ManagedDisk=@{StorageAccountType='Premium_LRS'}}}
+           StorageProfile=@{DataDisks=$script:State.Disks; ImageReference=@{ExactVersion='2026.12.01'}; OsDisk=@{DiskSizeGB=128; ManagedDisk=@{StorageAccountType='Premium_LRS'}}}
            OsProfile=@{AdminUsername='REPORT-CANARY-ADMIN';SshPublicKeys='REPORT-CANARY-SSH'} }
     }
-    function script:Invoke-AzVMRunCommand { [CmdletBinding()]param($ResourceGroupName,$VMName,$CommandId,$ScriptString,$DefaultProfile) $script:State.Writes++; $script:State.CommandId = $CommandId; [pscustomobject]@{ Value = @([pscustomobject]@{ Message = $script:State.RunOutput }) } }
+    function script:Invoke-AzVMRunCommand { [CmdletBinding()]param($ResourceGroupName,$VMName,$CommandId,$ScriptString,$DefaultProfile) $script:State.Writes++; $script:State.CommandId = $CommandId
+        if ($ScriptString.Contains('ASB_DISKS_OK')) {
+            $script:State.Calls += $CommandId
+            return @{ Value=@(@{Message=$script:State.DiskOutput}) }
+        }
+        $script:State.Calls += 'Packages'
+        [pscustomobject]@{ Value = @([pscustomobject]@{ Message = $script:State.RunOutput }) } }
 } $core $packages
 
 $subscription = '11111111-1111-1111-1111-111111111111'
@@ -94,9 +100,11 @@ function Reset-Fixtures {
         param($Id)
         $caps = @(
             @{ Name = 'HyperVGenerations'; Value = 'V1,V2' }, @{ Name = 'CpuArchitectureType'; Value = 'x64' },
+            @{ Name = 'MaxDataDiskCount'; Value = '2' },
             @{ Name = 'PremiumIO'; Value = 'True' }, @{ Name = 'vCPUs'; Value = '2' }, @{ Name = 'MemoryGB'; Value = '8' }
         )
         $script:State = @{
+            Disks = @(); Calls = @(); DiskOutput = "ASB_DISK_READY:1`nASB_DISKS_OK"
             Reads = 0; Writes = 0; PackageFailure = $false; ArmFailure = $false; UsageDenied = $false; Resources = @(); Validation = @()
             Image = [pscustomobject]@{ HyperVGeneration = 'V2'; Architecture = 'x64'; OSDiskImage = @{ SizeInGb = 127 } }
             Skus = @([pscustomobject]@{ Name = 'Standard_D2s_v5'; Family = 'standardDSv5Family'; ResourceType = 'virtualMachines'; Locations = @('australiaeast'); Capabilities = $caps; Restrictions = @() })
@@ -305,6 +313,42 @@ Reset-LinuxFixtures
 & $module { $script:State.RunOutput = 'ASB_RESULT:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('{"success":false,"rebootRequired":false,"packages":[]}')) }
 Assert-Throws { Invoke-BuilderDeployment -Plan $linuxPlan -Context $context -Catalog $catalog -Confirm:$false } 'packages failed.+/var/log/azure-server-builder' 'Failed Ubuntu packages cannot be reported as success'
 
+foreach ($os in 'Windows','Linux') {
+    $argsForBuild = @{ Context=$context; Catalog=$catalog; Confirm=$false }
+    if ($os -eq 'Windows') {
+        Reset-Fixtures
+        $recipe = $plan.Clone()
+        $recipe.OsType='Windows'; $recipe.ImageOffer='WindowsServer'; $recipe.SshPublicKey=''
+        $argsForBuild.AdminPassword = $password
+        $target = 'E'; $command = 'RunPowerShellScript'
+    } else {
+        Reset-LinuxFixtures
+        $recipe = $linuxPlan.Clone()
+        $target = '/data/files'; $command = 'RunShellScript'
+    }
+    $recipe.SchemaVersion=3
+    $recipe.DataDisks=@(@{SizeGiB=32;Type='StandardSSD_LRS';Target=''},@{SizeGiB=128;Type='Premium_LRS';Target=$target})
+    $argsForBuild.Plan=$recipe
+    & $module {
+        $script:State.Disks = @(@{Lun=1; DiskSizeGB=128; CreateOption='Empty'; ManagedDisk=@{
+            Id=($script:State.Changes[0].ResourceId -replace 'virtualMachines/APP01','disks/APP01-data-1'); StorageAccountType='Premium_LRS'
+        }})
+    }
+    $resultWithDisks = Invoke-BuilderDeployment @argsForBuild
+    $diskReport = Get-Content (Join-Path (Split-Path $resultWithDisks.ReportPath) 'build.json') -Raw | ConvertFrom-Json
+    Assert-True ((& $module { $script:State.Calls -join ',' }) -eq "$command,Packages" -and $diskReport.DataDisks[0].Status -eq 'Attached' -and $diskReport.DataDisks[1].Status -eq 'Ready') "$os prepares volumes before packages and preserves attach-only disks"
+    & $module { $script:State.Calls=@(); $script:State.DiskOutput='ASB_DISKS_OK' }
+    Assert-Throws { Invoke-BuilderDeployment @argsForBuild } 'disk setup could not be verified' 'Missing per-disk marker blocks applications'
+    Assert-True ((& $module { $script:State.Calls -join ',' }) -eq $command) 'No applications after unverified disk setup'
+    & $module { $script:State.Disks[0].ManagedDisk.Id='other'; $script:State.Calls=@() }
+    Assert-Throws { Invoke-BuilderDeployment @argsForBuild } 'verify new data disk' 'Reject mismatched disk identity'
+    Assert-True ((& $module { $script:State.Calls.Count }) -eq 0) 'No guest command on identity mismatch'
+    & $module { $script:State.Resources=@(@{ResourceType='Microsoft.Compute/disks';Name='APP01-data-1'}) }
+    Assert-Throws { Invoke-BuilderDeployment @argsForBuild } 'already exists' 'Reject disk name collision'
+    & $module { $script:State.Resources=@(); ($script:State.Skus[0].Capabilities | Where-Object Name -eq MaxDataDiskCount).Value='1' }
+    Assert-Throws { Invoke-BuilderDeployment @argsForBuild } 'allows 1 data disks' 'Enforce SKU limit'
+}
+Reset-Fixtures
 # Authentication options are checked without loading Az or contacting Microsoft.
 & $module {
     $script:State.InitializeCalls = 0

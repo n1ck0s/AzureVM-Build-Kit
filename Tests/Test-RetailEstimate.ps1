@@ -45,8 +45,12 @@ try {
         }
     } $fixture
     $price = Get-BuilderRetailEstimate $plan
-    Assert-Price ($price.HourlyRate -eq 0.2 -and $price.ComputeMonthly -eq 146 -and $price.TotalMonthly -eq 158.34) 'Windows uses the paginated on-demand hourly rate and adds the monthly disk once'
+    Assert-Price ($price.HourlyRate -eq 0.2d -and $price.ComputeMonthly -eq 146 -and $price.TotalMonthly -eq 158.34d) 'Windows uses the paginated on-demand hourly rate and adds the monthly disk once'
     Assert-Price ($price.DiskTier -eq 'E10 LRS' -and $price.Currency -eq 'USD') '127 GiB selects the 128 GiB standard tier'
+    $plan.DataDisks = @(@{SizeGiB=128;Type='StandardSSD_LRS'}) * 2
+    $price = Get-BuilderRetailEstimate $plan
+    Assert-Price ($price.DataDiskMonthly -eq 24.68d -and $price.TotalMonthly -eq 183.02d) 'Bill each data disk in addition to the OS disk'
+    $plan.DataDisks = @()
     $plan.OsType='Linux'
     Assert-Price ((Get-BuilderRetailEstimate $plan).ComputeMonthly -eq 73) 'Ubuntu uses the base VM price'
     $plan.OsDiskType='Premium_LRS'; $plan.OsDiskSizeGB=129
@@ -54,13 +58,13 @@ try {
     $blob = $disk.Clone(); $blob.productName='Premium Page Blob'; $blob.retailPrice=9
     $fixture.Disk += $blob
     $price = Get-BuilderRetailEstimate $plan
-    Assert-Price ($price.DiskTier -eq 'P15 LRS' -and $price.DiskMonthly -eq 12.34) '129 GiB rounds up to P15 and excludes page blob pricing'
+    Assert-Price ($price.DiskTier -eq 'P15 LRS' -and $price.DiskMonthly -eq 12.34d) '129 GiB rounds up to P15 and excludes page blob pricing'
     $fixture.FailDisk=$true
     $price = Get-BuilderRetailEstimate $plan
     Assert-Price ($null -eq $price.DiskMonthly -and $null -eq $price.TotalMonthly -and $price.ComputeMonthly -eq 73) 'Missing disk price preserves known compute and withholds the total'
     $fixture.FailDisk=$false
     $conflict = $linux.Clone(); $conflict.retailPrice=0.3; $fixture.Vm += $conflict
     $price = Get-BuilderRetailEstimate $plan
-    Assert-Price ($null -eq $price.HourlyRate -and $null -eq $price.TotalMonthly -and $price.DiskMonthly -eq 12.34) 'Ambiguous VM rates cannot produce a quote'
+    Assert-Price ($null -eq $price.HourlyRate -and $null -eq $price.TotalMonthly -and $price.DiskMonthly -eq 12.34d) 'Ambiguous VM rates cannot produce a quote'
     Write-Output "PASS: $passed retail estimate checks (offline meter fixtures)."
 } finally { Remove-Module $module -Force }

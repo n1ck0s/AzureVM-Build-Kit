@@ -44,6 +44,7 @@ function New-BuilderReport($Plan, $Review) {
             HoursPerMonth = Get-ReportNumber (Get-BuilderValue $cost 'Hours')
             ComputeMonthly = Get-ReportNumber (Get-BuilderValue $cost 'ComputeMonthly')
             DiskMonthly = Get-ReportNumber (Get-BuilderValue $cost 'DiskMonthly')
+            DataDiskMonthly = Get-ReportNumber (Get-BuilderValue $cost 'DataDiskMonthly')
             TotalMonthly = Get-ReportNumber (Get-BuilderValue $cost 'TotalMonthly')
             QuotaStatus = Get-ReportText (Get-BuilderValue $quota 'Status') '^(Sufficient|Insufficient|Unknown)$'
             Family = Get-ReportText (Get-BuilderValue $quota 'Family')
@@ -56,6 +57,7 @@ function New-BuilderReport($Plan, $Review) {
         SchemaVersion = 1; BuildId = [guid]::NewGuid().ToString('N'); StartedUtc = [datetime]::UtcNow.ToString('o'); FinishedUtc = $null
         Outcome = 'Failed'; Stage = 'Preflight'; DeploymentId = $null; Target = $target
         Infrastructure = [ordered]@{ VmState='Not submitted'; VmId=$null; Region=$null; Size=$null; ImagePublisher=$null; ImageOffer=$null; ImageSku=$null; ImageVersion=$null; DiskType=$null; DiskGiB=$null; SubnetId=$null; PrivateIp=$null }
+        DataDisks = @()
         ConfirmedResources = @(); ApprovedReview = $snapshot; RebootRequired = $null
         GuestLogDirectory = if ($os -in 'Windows','Linux') { Get-BuilderGuestLogPath -OsType $os }
         Packages = @(foreach ($id in @(Get-BuilderValue $Plan 'PackageIds')) {
@@ -102,6 +104,10 @@ function Set-BuilderArmEvidence($Report, $Plan, $Context, $Deployment) {
     }
     $allowedIds = @($vmId, "$base/Microsoft.Network/networkInterfaces/$($Plan.VmName)-nic",
         "$base/Microsoft.Network/networkSecurityGroups/$($Plan.VmName)-nsg", "$base/Microsoft.Compute/disks/$($Plan.VmName)-osdisk")
+    foreach ($entry in $Report.DataDisks) {
+        $allowedIds += "$base/Microsoft.Compute/disks/$($entry.Name)"
+        if ($Deployment) { $entry.Status = 'Attached' }
+    }
     if ($Deployment) { $Report.ConfirmedResources = $allowedIds }
     else {
         # Correlate partial resources with THIS submission. Looking up a VM by name
@@ -150,6 +156,8 @@ function ConvertTo-ReportHtmlTable($Fields) {
 function Save-BuilderReport($Report, [string]$Directory) {
     $Report.FinishedUtc = [datetime]::UtcNow.ToString('o')
     $summary = [ordered]@{ Outcome=$Report.Outcome; Stage=$Report.Stage; StartedUtc=$Report.StartedUtc; FinishedUtc=$Report.FinishedUtc; BuildId=$Report.BuildId; DeploymentId=$Report.DeploymentId; RebootRequired=$Report.RebootRequired; GuestLogDirectory=$Report.GuestLogDirectory }
+    $diskTables = @($Report.DataDisks | ForEach-Object { ConvertTo-ReportHtmlTable $_ }) -join ''
+    if (-not $diskTables) { $diskTables = '<p>No data disks requested.</p>' }
     $packageRows = foreach ($package in $Report.Packages) {
         "<tr><td>$(ConvertTo-ReportHtmlText $package.Id)</td><td>$(ConvertTo-ReportHtmlText $package.CatalogVersion)</td><td>$(ConvertTo-ReportHtmlText $package.Status)</td><td>$(ConvertTo-ReportHtmlText $package.ExitCode)</td></tr>"
     }
@@ -163,6 +171,7 @@ function Save-BuilderReport($Report, [string]$Directory) {
 <body><header>Azure VM Build Kit<h1>As-built report · $(ConvertTo-ReportHtmlText $Report.Target.VmName)</h1></header>
 <h2>Build outcome</h2>$(ConvertTo-ReportHtmlTable $summary)
 <h2>Observed infrastructure</h2>$(ConvertTo-ReportHtmlTable $Report.Infrastructure)$resourceList
+<h2>Data disks</h2>$diskTables
 <h2>Applications</h2>$packages<h2>Requested configuration</h2>$(ConvertTo-ReportHtmlTable $Report.Target)
 <h2>Approved retail estimate and vCPU quota</h2>$estimate</body></html>
 "@

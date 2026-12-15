@@ -66,7 +66,7 @@ $password = ConvertTo-SecureString 'offline-test-only-not-a-real-secret' -AsPlai
 $parameters = New-BuildParameters -Plan $plan -AdminPassword $password
 Assert-True ($parameters.adminPassword -is [Security.SecureString]) 'Password remains SecureString.'
 Assert-True ($parameters.vmName -eq $plan.VmName) 'VM name maps to template parameters.'
-Assert-True ($parameters.Count -eq 10) 'Only template parameters returned.'
+Assert-True ($parameters.Count -eq 11) 'Only template parameters returned.'
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('AzureServerBuilder-Core-' + [guid]::NewGuid().ToString('N') + '.json')
 try {
     $plan.AdminPassword = 'should-never-be-exported'
@@ -194,7 +194,7 @@ Assert-True ((@(Test-BuildPlan $linux) -join '|') -match 'SshPublicKey') '1024-b
 $linux = New-LinuxTestPlan
 $linuxParameters = New-BuildParameters -Plan $linux -AdminPassword $null
 Assert-True (-not $linuxParameters.ContainsKey('adminPassword') -and $linuxParameters.sshPublicKey -ceq $script:ed25519Key) 'Linux uses SSH and never receives a password parameter.'
-Assert-True ($linuxParameters.imageOffer -ceq 'ubuntu-24_04-lts' -and $linuxParameters.Count -eq 11) 'Linux parameter set matches its template.'
+Assert-True ($linuxParameters.imageOffer -ceq 'ubuntu-24_04-lts' -and $linuxParameters.Count -eq 12) 'Linux parameter set matches its template.'
 $ignoredPassword = ConvertTo-SecureString 'test-only-not-used-for-linux' -AsPlainText -Force
 try {
     Assert-True (-not (New-BuildParameters -Plan $linux -AdminPassword $ignoredPassword).ContainsKey('adminPassword')) 'Even an explicitly supplied password cannot enable Linux password authentication.'
@@ -215,6 +215,18 @@ try {
     $content = Get-Content -LiteralPath $temp -Raw
     Assert-True ($content -notmatch 'AdminPassword|SshPrivateKey|must-not-appear-in-export') 'Linux export excludes password and private-key fields.'
     $importedLinux = Import-BuildPlan $temp
+    $withDisks = @{} + $linux
+    $withDisks.SchemaVersion = 3
+    $withDisks.DataDisks = @(@{ SizeGiB=128; Type='StandardSSD_LRS'; Target='/data/files'; Token='omit-this' }, @{ SizeGiB=512; Type='Premium_LRS'; Target='' })
+    Export-BuildPlan -Plan $withDisks -Path $temp
+    $copy = Import-BuildPlan $temp
+    $managed = (New-BuildParameters -Plan $copy).dataDisks
+    Assert-True ($copy.DataDisks[0].Target -eq '/data/files' -and $managed.Count -eq 2 -and $managed[1].lun -eq 1 -and $managed[1].createOption -eq 'Empty' -and $managed[1].deleteOption -eq 'Detach' -and (Get-Content $temp -Raw) -notmatch 'omit-this') 'Disk plans preserve allowed fields and create empty retained disks.'
+    foreach ($bad in '/data/files','/etc','/data/../root','E','/srv/a;id') {
+        $withDisks.DataDisks[1].Target = $bad
+        Assert-Throws { New-BuildParameters $withDisks } 'Reject unsafe or duplicate mount point.'
+    }
+    Assert-True (@(Test-BuilderDataDisks @(@{SizeGiB=0;Type='Invalid';Target='C'}) Windows).Count -eq 3) 'Reject reserved drive, invalid size and unsupported disk.'
     Assert-True ($importedLinux.SchemaVersion -eq 2 -and $importedLinux.OsType -ceq 'Linux' -and $importedLinux.SshPublicKey -ceq $script:ed25519Key) 'Linux public key survives export/import exactly.'
     Assert-True (@(Test-BuildPlan $importedLinux).Count -eq 0) 'Imported Linux plan remains valid.'
 } finally { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } }

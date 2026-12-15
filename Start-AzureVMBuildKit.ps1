@@ -34,6 +34,7 @@ $script:ui = @{}
 foreach ($name in @('ModeText','ConnectButton','DeviceLogin','ConnectionText','MainTabs','SubscriptionBox','LocationBox',
     'ResourceGroupBox','SizeBox','SubnetBox','VmNameBox','OperatingSystemBox','ImageBox','AdminBox','PasswordInput','DiskTypeBox','DiskSizeBox',
     'PasswordPanel','SshPanel','SshKeyInput','LoadSshKeyButton','DiskSizeLabel',
+    'AddDiskButton','DiskRows','DiskHelp','DiskTargetLabel',
     'EnvironmentBox','OwnerBox','CatalogButton','CatalogText','RoleBox','RoleDescription','PackagePanel','ReviewButton',
     'PreviewButton','EstimateButton','EstimateText','ReviewText','ImportButton','ExportButton','DeployButton','OpenReportButton','LogText','StatusText','BusyBar')) {
     $script:ui[$name] = $script:window.FindName($name)
@@ -53,6 +54,8 @@ function Update-Buttons {
         $script:ui[$name].IsEnabled = -not $busy
     }
     $script:ui.ConnectButton.IsEnabled = -not $busy -and -not $script:demoMode
+    $script:ui.DiskRows.IsEnabled = -not $busy
+    $script:ui.AddDiskButton.IsEnabled = -not $busy -and $script:ui.DiskRows.Children.Count -lt 64
     $script:ui.PreviewButton.IsEnabled = -not $busy -and -not $script:demoMode -and $null -ne $script:ui.SubscriptionBox.SelectedItem
     $script:ui.EstimateButton.IsEnabled = $script:ui.PreviewButton.IsEnabled -and $null -ne $script:ui.SizeBox.SelectedItem
     $script:ui.DeployButton.IsEnabled = -not $busy -and -not $script:demoMode -and $null -ne $script:previewJson
@@ -150,12 +153,71 @@ function Get-UiImages([string]$OsType) {
         [pscustomobject]@{ Name='Windows Server 2025 Datacenter (Gen2)'; Offer='WindowsServer'; Sku='2025-datacenter-g2' }
     }
 }
+function Add-BuilderDiskRow($Disk) {
+    $row = [Windows.Controls.StackPanel]::new()
+    $row.Orientation = 'Horizontal'
+    $lun = [Windows.Controls.TextBlock]::new()
+    $lun.Width = 48
+    $lun.Margin = '0,10,0,0'
+    $lun.Text = [string]$script:ui.DiskRows.Children.Count
+    $size = [Windows.Controls.TextBox]::new()
+    $size.Width = 99
+    $size.Text = [string]$Disk.SizeGiB
+    $type = [Windows.Controls.ComboBox]::new()
+    $type.Width = 169
+    $type.ItemsSource = @('StandardSSD_LRS','Premium_LRS')
+    $type.SelectedItem = $Disk.Type
+    $target = [Windows.Controls.TextBox]::new()
+    $target.Width = 205
+    $target.Text = $Disk.Target
+    $remove = [Windows.Controls.Button]::new()
+    $remove.Content = 'Remove'
+    $remove.Margin = '0,4,0,12'
+    $remove.Add_Click({
+        param($Sender,$EventArgs)
+        $rows = $script:ui.DiskRows.Children
+        $rows.Remove($Sender.Parent)
+        for ($i = 0; $i -lt $rows.Count; $i++) { $rows[$i].Tag.Lun.Text = [string]$i }
+        Clear-Preview
+    })
+    $row.Tag = @{ Lun=$lun; Size=$size; Type=$type; Target=$target }
+    foreach ($control in $lun,$size,$type,$target,$remove) { [void]$row.Children.Add($control) }
+    $size.Add_TextChanged({ Clear-Preview })
+    $target.Add_TextChanged({ Clear-Preview })
+    $type.Add_SelectionChanged({ Clear-Preview })
+    [void]$script:ui.DiskRows.Children.Add($row)
+    Clear-Preview
+}
+
+function Get-UiDataDisks {
+    $os = Get-UiOsType
+    $disks = @(foreach ($row in $script:ui.DiskRows.Children) {
+        $size = 0
+        if (-not [int]::TryParse($row.Tag.Size.Text, [ref]$size)) { throw "Enter whole GiB for LUN $($row.Tag.Lun.Text)." }
+        $target = $row.Tag.Target.Text.Trim()
+        if ($os -eq 'Windows') { $target = $target.ToUpperInvariant() -replace ':$','' }
+        [ordered]@{ SizeGiB=$size; Type=$row.Tag.Type.SelectedItem; Target=$target }
+    })
+    $errors = @(Test-BuilderDataDisks $disks $os)
+    if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+    $disks
+}
+
+$script:ui.AddDiskButton.Add_Click({ Add-BuilderDiskRow @{ SizeGiB=128; Type='StandardSSD_LRS'; Target='' } })
+
 function Update-OperatingSystemUi {
     $wasLoading = $script:loading
     $script:loading = $true
     try {
         $osType = Get-UiOsType
         $linux = $osType -eq 'Linux'
+        if ($script:ui.DiskRows.Tag -ne $osType) {
+            foreach ($row in $script:ui.DiskRows.Children) { $row.Tag.Target.Clear() }
+            $script:ui.DiskRows.Tag = $osType
+        }
+        $script:ui.DiskTargetLabel.Text = if ($linux) { 'Mount point (ext4)' } else { 'Drive letter (NTFS)' }
+        $hint = if ($linux) { 'Enter a path such as /data/files to format as ext4 and mount at boot.' } else { 'Enter E through Z to format as NTFS and assign a drive letter.' }
+        $script:ui.DiskHelp.Text = "$hint Leave the target blank to attach an empty disk. Switching OS clears targets. Azure retains data disks when the VM is deleted."
         Set-Items 'ImageBox' @(Get-UiImages $osType)
         $script:ui.PasswordPanel.Visibility = if ($linux) { 'Collapsed' } else { 'Visible' }
         $script:ui.SshPanel.Visibility = if ($linux) { 'Visible' } else { 'Collapsed' }
@@ -230,7 +292,7 @@ function Get-UiPlan {
     $tags.Environment = $script:ui.EnvironmentBox.Text.Trim()
     $tags.Owner = $script:ui.OwnerBox.Text.Trim()
     $plan = [ordered]@{
-        SchemaVersion=2; OsType=$osType; SubscriptionId=[string]$sub.Id; TenantId=[string]$sub.TenantId
+        SchemaVersion=3; DataDisks=@(Get-UiDataDisks); OsType=$osType; SubscriptionId=[string]$sub.Id; TenantId=[string]$sub.TenantId
         ResourceGroupName=[string]$group.ResourceGroupName; Location=[string]$location.Location
         VmName=$script:ui.VmNameBox.Text.Trim(); VmSize=[string]$size.Name
         ImageOffer=[string]$image.Offer; ImageSku=[string]$image.Sku; AdminUsername=$script:ui.AdminBox.Text.Trim()
@@ -254,7 +316,13 @@ function Get-PlanReview($Plan) {
     $packages = @(Resolve-BuildPackages -Catalog $script:catalog -PackageIds $Plan.PackageIds -OsType (Get-BuildOsType -Plan $Plan))
     $inventory = if ($packages.Count) { ($packages | ForEach-Object { "  $($_.name) $($_.version) [$($_.id)]" }) -join "`n" } else { '  No application packages selected.' }
     $image = Get-BuildImageReference -Plan $Plan
-    return "BUILD PLAN`n$($Plan.VmName) | $($Plan.Location) | $($Plan.VmSize)`nIMAGE: $($image.Publisher):$($image.Offer):$($image.Sku):$($image.Version)`n`nAPPLICATION ORDER`n$inventory`n`nCONFIGURATION (no passwords or private keys)`n$($Plan | ConvertTo-Json -Depth 12)"
+    $volumes = @(for ($lun=0; $lun -lt $Plan.DataDisks.Count; $lun++) {
+        $entry = $Plan.DataDisks[$lun]
+        $action = if (-not $entry.Target) { 'attach only' } elseif ($Plan.OsType -eq 'Windows') { "NTFS $($entry.Target):" } else { "ext4 $($entry.Target)" }
+        "  LUN $lun | $($entry.SizeGiB) GiB | $($entry.Type) | $action"
+    })
+    if (-not $volumes.Count) { $volumes = @('  None') }
+    return "BUILD PLAN`n$($Plan.VmName) | $($Plan.Location) | $($Plan.VmSize)`nIMAGE: $($image.Publisher):$($image.Offer):$($image.Sku):$($image.Version)`n`nDATA DISKS`n$($volumes -join "`n")`n`nAPPLICATION ORDER`n$inventory`n`nCONFIGURATION (no passwords or private keys)`n$($Plan | ConvertTo-Json -Depth 12)"
 }
 function Get-RegionData {
     if ($script:loading -or $script:demoMode) { return }
@@ -313,7 +381,7 @@ $script:ui.ConnectButton.Add_Click({
     if ($script:demoMode) { return }
     try {
         Clear-Preview
-        $script:ui.MainTabs.SelectedIndex = 3
+        $script:ui.MainTabs.SelectedIndex = 4
         Start-BuilderTask 'Checking required Azure PowerShell modules' {
             [pscustomobject]@{ Missing = @(Get-BuilderMissingAzModule) }
         } @{} { param($Result); Complete-BuilderAzModuleCheck $Result }
@@ -411,6 +479,8 @@ function Apply-ImportedPlan($Plan, $Inventory) {
         } else { Set-Items 'ImageBox' @(Get-UiImages $osType) 'Sku' $Plan.ImageSku }
         $script:ui.DiskTypeBox.SelectedItem = $Plan.OsDiskType
         $script:ui.DiskSizeBox.Text = [string]$Plan.OsDiskSizeGB
+        $script:ui.DiskRows.Children.Clear()
+        if ($Plan.SchemaVersion -eq 3) { foreach ($disk in $Plan.DataDisks) { Add-BuilderDiskRow $disk } }
         $script:ui.EnvironmentBox.Text = $Plan.Tags.Environment
         $script:ui.OwnerBox.Text = $Plan.Tags.Owner
         $script:additionalTags = @{}
@@ -463,6 +533,7 @@ $script:ui.EstimateButton.Add_Click({
         $plan = @{
             Location = $script:ui.LocationBox.SelectedItem.Location; VmSize = $sku.Name; OsType = Get-UiOsType
             OsDiskType = $script:ui.DiskTypeBox.SelectedItem; OsDiskSizeGB = $size
+            DataDisks = @(Get-UiDataDisks)
         }
         Start-BuilderTask 'Checking retail prices and subscription vCPU quota' {
             param($Data)
@@ -508,7 +579,7 @@ $script:ui.DeployButton.Add_Click({
             throw 'The build has changed or has not passed preview. Run Validate + Azure preview again.'
         }
         $answer = [Windows.MessageBox]::Show($script:window,
-            "Create $($plan.VmName) in $($plan.ResourceGroupName), $($plan.Location), subscription $($plan.SubscriptionId)?`n`n$($script:ui.EstimateText.Text)`n`nThis creates billable resources and executes the reviewed application packages.",
+            "New data disks: $($plan.DataDisks.Count). Format targets: $(@($plan.DataDisks | Where-Object { $_.Target } | ForEach-Object { $_.Target }) -join ', ')`n`nCreate $($plan.VmName) in $($plan.ResourceGroupName), $($plan.Location), subscription $($plan.SubscriptionId)?`n`n$($script:ui.EstimateText.Text)`n`nThis creates billable resources and executes the reviewed application packages.",
             'Deploy reviewed build', 'YesNo', 'Question', 'No')
         if ($answer -ne 'Yes') { return }
         $password = Get-PreviewPassword $plan
@@ -517,7 +588,7 @@ $script:ui.DeployButton.Add_Click({
         $script:lastReport = $null
         $script:ui.OpenReportButton.IsEnabled = $false
         Clear-Preview
-        $script:ui.MainTabs.SelectedIndex = 3
+        $script:ui.MainTabs.SelectedIndex = 4
         Start-BuilderTask 'Deploying server and applications; keep this window open' {
             param($Data)
             $logger = { param($Message); $Data.LogQueue.Enqueue([string]$Message) }
@@ -573,6 +644,8 @@ if ($SmokeTest) {
     if (-not $Demo) { throw 'Use -Demo with -SmokeTest to verify without Azure.' }
     $plan = Get-UiPlan
     $script:ui.ReviewText.Text = Get-PlanReview $plan
+    Add-BuilderDiskRow @{ SizeGiB=128; Type='StandardSSD_LRS'; Target='e:' }
+    if ((Get-UiPlan).DataDisks[0].Target -ne 'E') { throw 'Windows drive letter normalization failed.' }
     # Exercise both OS selectors, authentication controls and actual role-selection events.
     $keyBytes = [byte[]](0,0,0,11) + [Text.Encoding]::ASCII.GetBytes('ssh-ed25519') + [byte[]](0,0,0,32) + [byte[]](1..32)
     $demoPublicKey = 'ssh-ed25519 ' + [Convert]::ToBase64String($keyBytes) + ' asb-demo-only'
@@ -588,6 +661,8 @@ if ($SmokeTest) {
             $caught = $false
             try { [void](Get-UiPlan) } catch { $caught = $true }
             if (-not $caught) { throw 'Ubuntu must reject private key text.' }
+            if ($script:ui.DiskRows.Children[0].Tag.Target.Text) { throw 'OS switch retained disk target.' }
+            $script:ui.DiskRows.Children[0].Tag.Target.Text = '/data/files'
             $script:ui.SshKeyInput.Text = $demoPublicKey
             if ($script:ui.PasswordInput.SecurePassword.Length -ne 0) { throw 'Switching to Ubuntu must clear the Windows password.' }
         } elseif ($script:ui.SshPanel.Visibility -ne 'Collapsed') { throw 'Windows must hide SSH-key controls.' }
@@ -619,13 +694,13 @@ if ($SmokeTest) {
     $inventory = @{ Sizes=$script:ui.SizeBox.ItemsSource; Subnets=$script:ui.SubnetBox.ItemsSource }
     Apply-ImportedPlan $linuxPlan $inventory
     $importedLinux = Get-UiPlan
-    if ($importedLinux.OsType -ne 'Linux' -or $importedLinux.SshPublicKey -ne $demoPublicKey -or ($importedLinux.PackageIds -join ',') -ne ($linuxPlan.PackageIds -join ',')) {
+    if ($importedLinux.DataDisks[0].Target -ne '/data/files' -or $importedLinux.OsType -ne 'Linux' -or $importedLinux.SshPublicKey -ne $demoPublicKey -or ($importedLinux.PackageIds -join ',') -ne ($linuxPlan.PackageIds -join ',')) {
         throw 'Ubuntu plan import must restore OS, SSH public key and package selection.'
     }
     # Importing a legacy Windows recipe also switches the UI back correctly.
     $legacyPlan = [ordered]@{}
     foreach ($key in $plan.Keys) {
-        if ($key -notin @('OsType','ImageOffer','SshPublicKey')) { $legacyPlan[$key] = $plan[$key] }
+        if ($key -notin @('OsType','ImageOffer','SshPublicKey','DataDisks')) { $legacyPlan[$key] = $plan[$key] }
     }
     $legacyPlan.SchemaVersion = 1
     Apply-ImportedPlan $legacyPlan $inventory

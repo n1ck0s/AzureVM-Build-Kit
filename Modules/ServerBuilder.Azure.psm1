@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 $script:requiredAzModules = @('Az.Accounts', 'Az.Resources', 'Az.Compute', 'Az.Network')
 . (Join-Path $PSScriptRoot 'ServerBuilder.Estimates.ps1')
 . (Join-Path $PSScriptRoot 'ServerBuilder.Reporting.ps1')
+. (Join-Path $PSScriptRoot 'ServerBuilder.Disks.ps1')
 
 function Get-BuilderTemplatePath {
     param([Parameter(Mandatory)]$Plan)
@@ -167,6 +168,8 @@ function Get-BuilderSkus {
             Cores = $cores
             Family = [string](Get-BuilderValue $sku 'Family')
             MemoryGB = $memory
+            DiskControllers = [string]$capabilities['DiskControllerTypes']
+            MaxDataDiskCount = [int]$capabilities['MaxDataDiskCount']
             PremiumIO = ($capabilities['PremiumIO'] -eq 'True')
         }
     }
@@ -192,21 +195,27 @@ function Assert-BuilderTarget {
     }
     # Enumerating the RG propagates authorization errors instead of interpreting them as "not found".
     $resources = @(Get-AzResource -ResourceGroupName $Plan.ResourceGroupName -DefaultProfile $Context -ErrorAction Stop)
+    $data = @(Get-BuilderValue $Plan 'DataDisks' @())
+    $names = @(for ($i=0; $i -lt $data.Count; $i++) { "$($Plan.VmName)-data-$i" })
     $expected = @{
         'Microsoft.Compute/virtualMachines' = [string]$Plan.VmName
         'Microsoft.Network/networkInterfaces' = "$($Plan.VmName)-nic"
         'Microsoft.Network/networkSecurityGroups' = "$($Plan.VmName)-nsg"
-        'Microsoft.Compute/disks' = "$($Plan.VmName)-osdisk"
+        'Microsoft.Compute/disks' = @("$($Plan.VmName)-osdisk") + $names
     }
     foreach ($resource in $resources) {
         $type = [string]$resource.ResourceType
-        if ($expected.ContainsKey($type) -and $resource.Name -eq $expected[$type]) {
+        if ($expected.ContainsKey($type) -and $resource.Name -in $expected[$type]) {
             throw "A resource named '$($resource.Name)' already exists. This builder only creates new servers; choose another VM name."
         }
     }
     $skus = @(Get-BuilderSkus -Location $Plan.Location -Context $Context | Where-Object Name -eq $Plan.VmSize)
     if ($skus.Count -ne 1) { throw 'The selected VM size is unavailable or incompatible with x64 Generation 2 Trusted Launch in this subscription and region.' }
-    if ($Plan.OsDiskType -eq 'Premium_LRS' -and -not $skus[0].PremiumIO) { throw 'This VM size does not support Premium SSD disks. Select Standard SSD or another size.' }
+    if ($skus[0].DiskControllers -match '^\s*NVMe\s*$' -and (Get-BuildOsType $Plan) -eq 'Windows' -and @($data | Where-Object { $_.Target }).Count) {
+        throw 'Windows automatic formatting requires SCSI. Leave drive letters blank for attachment only or choose a SCSI size.'
+    }
+    if ($data.Count -gt $skus[0].MaxDataDiskCount) { throw "This SKU allows $($skus[0].MaxDataDiskCount) data disks or its limit is unavailable. Reduce the disk count or change size." }
+    if (($Plan.OsDiskType -eq 'Premium_LRS' -or @($data | Where-Object Type -eq Premium_LRS).Count) -and -not $skus[0].PremiumIO) { throw 'This VM size does not support Premium SSD disks. Select Standard SSD or another size.' }
     $imageReference = Get-BuildImageReference -Plan $Plan
     $image = Get-AzVMImage -Location $Plan.Location -PublisherName $imageReference.Publisher -Offer $imageReference.Offer -Skus $imageReference.Sku -Version $imageReference.Version -DefaultProfile $Context -ErrorAction Stop
     if ($null -eq $image -or (Get-BuilderValue $image 'HyperVGeneration') -ne 'V2') { throw 'The chosen Generation 2 operating system image is not available in this region.' }
@@ -321,7 +330,7 @@ function Invoke-BuilderDeployment {
         $ReviewSnapshot,
         [scriptblock]$OnReportSaved
     )
-    if (-not $PSCmdlet.ShouldProcess("$($Plan.SubscriptionId)/$($Plan.ResourceGroupName)/$($Plan.VmName)", 'Create an Azure VM, NIC, NSG and disk, then install selected packages')) { return }
+    if (-not $PSCmdlet.ShouldProcess("$($Plan.SubscriptionId)/$($Plan.ResourceGroupName)/$($Plan.VmName)", 'Create an Azure VM, NIC, NSG and disks, format requested volumes and install selected packages')) { return }
     $report = New-BuilderReport $Plan $ReviewSnapshot
     $reportPath = $null
     try {
@@ -365,6 +374,12 @@ function Invoke-BuilderDeploymentSteps($Plan, $AdminPassword, $Context, $Catalog
     $preflight = Test-BuilderDeployment -Plan $Plan -AdminPassword $AdminPassword -Context $Context
     & $Log $preflight.Quota.Summary | Out-Null
     $parameters = New-BuildParameters -Plan $Plan -AdminPassword $AdminPassword
+    $Report.DataDisks = @(foreach ($item in $parameters.dataDisks) {
+        [ordered]@{ Lun=$item.lun; Name=$item.name; SizeGiB=$item.diskSizeGB; Type=$item.managedDisk.storageAccountType
+            Target=$Plan.DataDisks[$item.lun].Target; Status='Unverified' }
+    })
+    $targets = @($Report.DataDisks | Where-Object { $_.Target })
+    if ($targets.Count) { $diskScript = New-BuilderDiskScript $targets $osType }
     $deploymentName = 'asb-{0}-{1}' -f $Plan.VmName, [guid]::NewGuid().ToString('N').Substring(0,12)
     & $Log "Creating VM '$($Plan.VmName)' in '$($Plan.Location)'. Deployment: $deploymentName" | Out-Null
     $Report.DeploymentId = "/subscriptions/$($Plan.SubscriptionId)/resourceGroups/$($Plan.ResourceGroupName)/providers/Microsoft.Resources/deployments/$deploymentName"
@@ -374,9 +389,9 @@ function Invoke-BuilderDeploymentSteps($Plan, $AdminPassword, $Context, $Catalog
     if ($deployment.ProvisioningState -ne 'Succeeded') { throw "Azure deployment '$deploymentName' did not succeed. Inspect its deployment history; partial resources are retained." }
     Set-BuilderArmEvidence $Report $Plan $Context $deployment
     $packageResult = [pscustomobject]@{ success = $true; rebootRequired = $false; packages = @() }
-    if (@($Plan.PackageIds).Count -gt 0) {
+    if ($targets.Count -or @($Plan.PackageIds).Count -gt 0) {
         $Report.Stage = 'Guest agent readiness'
-        & $Log 'Waiting for the Azure VM agent before installing applications.' | Out-Null
+        & $Log 'Waiting for the Azure VM agent before guest configuration.' | Out-Null
         $ready = $false
         for ($attempt = 0; $attempt -lt 30; $attempt++) {
             $view = Get-AzVM -ResourceGroupName $Plan.ResourceGroupName -Name $Plan.VmName -Status -DefaultProfile $Context -ErrorAction Stop
@@ -386,8 +401,15 @@ function Invoke-BuilderDeploymentSteps($Plan, $AdminPassword, $Context, $Catalog
             Start-Sleep -Seconds 10
         }
         if (-not $ready) { throw 'The VM was created but its guest agent was not ready after five minutes. Packages were not installed; inspect VM agent health and outbound connectivity.' }
-        $guestLogPath = Get-BuilderGuestLogPath -OsType $osType
         $commandId = if ($osType -eq 'Linux') { 'RunShellScript' } else { 'RunPowerShellScript' }
+    }
+    if ($targets.Count) {
+        $Report.Stage = 'Data disk setup'
+        & $Log 'Verifying new disk attachments and configuring selected volumes.' | Out-Null
+        Invoke-BuilderDiskSetup $Plan $Context $targets $commandId $diskScript
+    }
+    if (@($Plan.PackageIds).Count) {
+        $guestLogPath = Get-BuilderGuestLogPath -OsType $osType
         & $Log "Installing selected application packages. Guest logs are in $guestLogPath." | Out-Null
         $Report.Stage = 'Application installation'
         foreach ($entry in $Report.Packages) { $entry.Status = 'Unverified' }

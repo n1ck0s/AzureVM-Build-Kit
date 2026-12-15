@@ -90,6 +90,27 @@ function Test-BuildSshPublicKey {
     } catch { return $invalid }
 }
 
+function Test-BuilderDataDisks {
+    param($Disks, [string]$OsType)
+    if ($Disks -isnot [array]) { 'DataDisks must be an array.'; return }
+    if ($Disks.Count -gt 64) { 'Azure supports at most 64 data disks per VM.' }
+    $targets = @{}
+    for ($lun = 0; $lun -lt $Disks.Count; $lun++) {
+        $disk = $Disks[$lun]
+        $size = Get-PlanValue $disk 'SizeGiB'
+        $type = Get-PlanValue $disk 'Type'
+        $target = Get-PlanValue $disk 'Target'
+        if (($size -isnot [int] -and $size -isnot [long]) -or $size -lt 1 -or $size -gt 32767) { "LUN $lun requires 1 to 32767 whole GiB." }
+        if ($type -isnot [string] -or $type -cnotin 'StandardSSD_LRS','Premium_LRS') { "Unsupported disk type at LUN $lun." }
+        if ($target -isnot [string]) { "LUN $lun requires a text target or an empty string for attachment only."; continue }
+        if ($target -eq '') { continue }
+        if ($OsType -eq 'Windows' -and $target -cnotmatch '^[E-Z]\z') { "LUN $lun requires a drive letter from E to Z." }
+        if ($OsType -eq 'Linux' -and $target -cnotmatch '^/(data|srv|mnt)/[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}\z') { "LUN $lun requires a mount point such as /data/files, /srv/files or /mnt/files." }
+        if ($targets.ContainsKey($target)) { "Duplicate disk target at LUN $lun." }
+        $targets[$target] = $true
+    }
+}
+
 function Test-BuildPlan {
     <# Returns zero or more error strings. Does not contact Azure. #>
     [CmdletBinding()]
@@ -100,8 +121,8 @@ function Test-BuildPlan {
         return
     }
     $schemaVersion = Get-PlanValue $Plan 'SchemaVersion'
-    if ($schemaVersion -isnot [int] -and $schemaVersion -isnot [long]) { 'SchemaVersion must be the integer 1 or 2.' }
-    elseif ($schemaVersion -notin @(1, 2)) { 'SchemaVersion must be 1 or 2.' }
+    if ($schemaVersion -isnot [int] -and $schemaVersion -isnot [long]) { 'SchemaVersion must be an integer.' }
+    elseif ($schemaVersion -notin @(1, 2, 3)) { 'SchemaVersion must be 1, 2 or 3.' }
     $osType = 'Windows'
     if ($schemaVersion -eq 1) {
         $legacyOs = Get-PlanValue $Plan 'OsType'
@@ -147,8 +168,8 @@ function Test-BuildPlan {
         Test-BuildSshPublicKey -PublicKey (Get-PlanValue $Plan 'SshPublicKey')
     } else {
         if ((Get-PlanValue $Plan 'ImageSku') -notin @('2022-datacenter-g2', '2025-datacenter-g2')) { 'Choose a supported Windows Server Gen2 image SKU.' }
-        if ($schemaVersion -eq 2 -and (Get-PlanValue $Plan 'ImageOffer') -cne 'WindowsServer') { 'Windows requires the WindowsServer image offer.' }
-        if ($schemaVersion -eq 2 -and (Get-PlanValue $Plan 'SshPublicKey') -cne '') { 'SshPublicKey must be empty for Windows.' }
+        if ($schemaVersion -ge 2 -and (Get-PlanValue $Plan 'ImageOffer') -cne 'WindowsServer') { 'Windows requires the WindowsServer image offer.' }
+        if ($schemaVersion -ge 2 -and (Get-PlanValue $Plan 'SshPublicKey') -cne '') { 'SshPublicKey must be empty for Windows.' }
     }
 
     $admin = [string](Get-PlanValue $Plan 'AdminUsername')
@@ -166,6 +187,9 @@ function Test-BuildPlan {
 
     if ((Get-PlanValue $Plan 'OsDiskType') -notin @('StandardSSD_LRS', 'Premium_LRS')) { 'OsDiskType must be StandardSSD_LRS or Premium_LRS.' }
     $diskSize = Get-PlanValue $Plan 'OsDiskSizeGB'
+    $disks = Get-PlanValue $Plan 'DataDisks'
+    if ($schemaVersion -eq 3) { Test-BuilderDataDisks $disks $osType }
+    elseif ($null -ne $disks) { 'DataDisks requires schema version 3.' }
     $minimumDiskSize = if ($osType -eq 'Linux') { 30 } else { 127 }
     if (($diskSize -isnot [int] -and $diskSize -isnot [long]) -or $diskSize -lt $minimumDiskSize -or $diskSize -gt 4095) { "OsDiskSizeGB must be an integer between $minimumDiskSize and 4095." }
     if ([string](Get-PlanValue $Plan 'RoleId') -notmatch '^[a-z][a-z0-9-]{0,63}$') { 'RoleId must be a lowercase catalog identifier.' }
@@ -201,6 +225,12 @@ function Copy-PublicBuildPlan {
     $copy = [ordered]@{}
     foreach ($field in $script:PlanFields) { $copy[$field] = Get-PlanValue $Plan $field }
     $copy.SchemaVersion = 2
+    if ((Get-PlanValue $Plan 'SchemaVersion') -eq 3) {
+        $copy.SchemaVersion = 3
+        $copy.DataDisks = @(foreach ($disk in $Plan.DataDisks) {
+            [ordered]@{ SizeGiB=$disk.SizeGiB; Type=$disk.Type; Target=$disk.Target }
+        })
+    }
     $copy.OsType = Get-BuildOsType -Plan $Plan
     $copy.ImageOffer = (Get-BuildImageReference -Plan $Plan).Offer
     if ($copy.OsType -eq 'Windows') { $copy.SshPublicKey = '' }
@@ -232,6 +262,17 @@ function New-BuildParameters {
         $result['imageOffer'] = (Get-BuildImageReference -Plan $Plan).Offer
         $result['sshPublicKey'] = (Get-PlanValue $Plan 'SshPublicKey').Trim()
     } else { $result['adminPassword'] = $AdminPassword }
+    $result.dataDisks = @()
+    if ($Plan.SchemaVersion -eq 3) {
+        $result.dataDisks = @(for ($lun = 0; $lun -lt $Plan.DataDisks.Count; $lun++) {
+            $disk = $Plan.DataDisks[$lun]
+            @{
+                name = "$($Plan.VmName)-data-$lun"; lun = $lun; diskSizeGB = $disk.SizeGiB
+                managedDisk = @{ storageAccountType = $disk.Type }
+                createOption = 'Empty'; deleteOption = 'Detach'; caching = 'None'
+            }
+        })
+    }
     return $result
 }
 
@@ -260,4 +301,4 @@ function Import-BuildPlan {
     return (Copy-PublicBuildPlan -Plan $plan)
 }
 
-Export-ModuleMember -Function Test-BuildPlan, New-BuildParameters, Export-BuildPlan, Import-BuildPlan, Get-BuildOsType, Get-BuildImageReference
+Export-ModuleMember -Function Test-BuildPlan, Test-BuilderDataDisks, New-BuildParameters, Export-BuildPlan, Import-BuildPlan, Get-BuildOsType, Get-BuildImageReference

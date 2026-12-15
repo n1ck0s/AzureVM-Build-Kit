@@ -23,6 +23,8 @@ if ([string]::IsNullOrWhiteSpace($PythonPath)) {
 }
 if ([string]::IsNullOrWhiteSpace($BashPath) -or -not (Test-Path -LiteralPath $BashPath -PathType Leaf)) { throw 'Git Bash is required for synthetic Linux runner tests. Set -BashPath.' }
 if ([string]::IsNullOrWhiteSpace($PythonPath) -or -not (Test-Path -LiteralPath $PythonPath -PathType Leaf)) { throw 'Python 3 is required for synthetic Linux runner tests. Set -PythonPath.' }
+& $PythonPath (Join-Path $PSScriptRoot 'test_disk_safety.py')
+if ($LASTEXITCODE -ne 0) { throw 'Ubuntu disk safety checks failed.' }
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('AsbLinux-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $testRoot | Out-Null
 try {

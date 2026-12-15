@@ -73,18 +73,33 @@ If a download fails, the error identifies the module. After resolving the issue,
 1. Select **Connect to Azure**. Interactive browser authentication supports your account's MFA requirements. For device authentication, tick **Device login** first and follow instructions in **Activity**.
 2. Select a subscription, existing resource group, region, compatible VM size and existing subnet.
 3. Select **Windows Server** or **Ubuntu Server LTS**, then the server image. Enter the server name, local administrator, disk configuration and ownership tags. Windows requires a password; Ubuntu requires an SSH public key.
-4. In **Applications**, open a reviewed catalogue from your Git checkout, select a server function, and adjust the package checkboxes. Only profiles and packages for the selected operating system appear. Dependencies are added automatically and displayed in installation order in the build review.
-5. In **Review**, select **Check cost and quota** to compare sizes, or select **Validate + Azure preview** for the full build. A successful preview shows the cost estimate, available vCPU quota, and ARM What-If results.
-6. Review the changes, then select **Deploy reviewed build** and confirm the specific VM, resource group, region and subscription. This creates billable resources. Changes to the configuration invalidate the preview.
-7. Keep the application open during deployment. **Activity** records progress and the final result. A required reboot is reported for you to schedule; package scripts must not initiate one.
+4. In **Data disks**, optionally add one row per new disk and choose whether to format it.
+5. In **Applications**, open a reviewed catalogue from your Git checkout, select a server function, and adjust the package checkboxes. Only profiles and packages for the selected operating system appear. Dependencies are added automatically and displayed in installation order in the build review.
+6. In **Review**, select **Check cost and quota** to compare sizes, or select **Validate + Azure preview** for the full build. A successful preview shows the cost estimate, available vCPU quota, and ARM What-If results.
+7. Review the changes, then select **Deploy reviewed build** and confirm the specific VM, resource group, region and subscription. This creates billable resources. Changes to the configuration invalidate the preview.
+8. Keep the application open during deployment. **Activity** records progress and the final result. A required reboot is reported for you to schedule; package scripts must not initiate one.
 
 The Azure identity needs sufficient permissions to read inventory, validate/preview deployments, create the VM/NIC/NSG/disk and managed identity, join the selected subnet, and execute VM Run Command. Resource-group Contributor plus suitable subnet permissions is a common starting point; your administrator should scope access according to policy. The app does not grant itself access or register providers automatically. Ensure Microsoft.Compute and Microsoft.Network are registered in the subscription.
+
+### Data disks
+
+Choose **Add disk** and set a capacity of 1–32,767 GiB and Standard SSD or Premium SSD (LRS). Row order assigns LUNs starting at zero. Removing a row edits the plan only. Preview checks the VM SKU limit, Premium SSD support and resource names. New disks use `<vm>-data-<lun>` and no host caching.
+
+| Target | What happens during deployment |
+| --- | --- |
+| Blank | Attach a new empty disk without guest changes. |
+| Windows letter such as `E` | Create a GPT partition, format NTFS and assign an unused letter from E through Z. Automatic setup requires Azure SCSI port 2, target 0. Use attachment only for NVMe or other mappings. |
+| Ubuntu path such as `/data/files` | Format the whole disk as ext4 and mount it by UUID at boot using `/etc/fstab` with `nofail`. Choose a single directory below `/data`, `/srv` or `/mnt`. Azure LUN links must be available in the guest. |
+
+Switching OS clears targets. The kit verifies Azure disk IDs, LUNs, sizes and storage types before requesting guest changes. It checks all selected devices before formatting and stops if a disk is ambiguous, in use or already initialized. If setup fails, applications do not run. Earlier volumes may already be formatted. Inspect the report and guest before taking further action. Existing disks cannot be selected, resized or deleted from the kit.
+
+New GUI plans use schema 3 and store size, type and target per disk. Earlier plans load without data disks. HTML and JSON reports list disk names, LUNs, requested settings and status. **Attached** indicates a successful ARM deployment. **Ready** also requires guest confirmation.
 
 ### Cost and quota checks
 
 After selecting a subscription, region, VM size, OS and disk, open **Review → Check cost and quota**. You can compare configurations before entering guest credentials. Changing the build clears the previous result.
 
-The monthly estimate uses public USD pay-as-you-go rates for one VM running 730 hours and one locally redundant managed OS disk. Windows Server uses the Windows compute rate and Ubuntu uses the base VM rate. Disk capacity rounds up to the billed tier (for example, a 129 GiB Premium SSD uses P15 at 256 GiB). The estimate excludes discounts, reservations, tax, network traffic, disk transactions, backup, and other services. When a price is unavailable or ambiguous, the kit shows the available component and marks the total unavailable. [Azure Retail Prices API](https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices)
+The monthly estimate uses public USD pay-as-you-go rates for one VM running 730 hours plus the OS disk and all configured data disks. Windows Server uses the Windows compute rate and Ubuntu uses the base VM rate. Disk capacity rounds up to the billed tier (for example, a 129 GiB Premium SSD uses P15 at 256 GiB). The estimate excludes discounts, reservations, tax, network traffic, disk transactions, backup, and other services. When a price is unavailable or ambiguous, the kit shows the available component and marks the total unavailable. [Azure Retail Prices API](https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices)
 
 The kit reads current usage and limits for **total regional vCPUs** and **the selected VM size family** in the chosen subscription. Either quota falling short blocks preview and deployment. The kit checks quota again before creating resources. Missing quota records or denied usage reads appear as unavailable, and Azure template validation still runs. Quota results are a snapshot. Azure also checks physical capacity at allocation time. [Azure vCPU quotas](https://learn.microsoft.com/en-us/azure/virtual-machines/quotas)
 
@@ -99,13 +114,13 @@ The kit reads current usage and limits for **total regional vCPUs** and **the se
 | Network | New private NIC on an existing same-region, same-subscription subnet; no public IP |
 | Security | Trusted Launch, Secure Boot, vTPM, system-assigned managed identity, NIC NSG denying Internet inbound |
 | Updates | Windows automatic OS patch mode; Ubuntu uses its image's update configuration; managed boot diagnostics |
-| Storage | Standard SSD or compatible Premium SSD OS disk; minimum 127 GiB Windows / 30 GiB Ubuntu; existing data disks are not managed |
+| Storage | Standard SSD or compatible Premium SSD OS disk; minimum 127 GiB Windows / 30 GiB Ubuntu; optional new managed data disks |
 | Installation | Reviewed PowerShell/Bash scripts sent through Azure Run Command; no inbound PowerShell, RDP or SSH needed for installation |
 | Plans | Schema v2 JSON with operating system, image and Ubuntu public key; no passwords or private keys; existing v1 Windows plans remain importable |
 
 Your existing Bastion, VPN or private network provides administrative access. The application does not create an outbound path. Your subnet needs suitable NAT, firewall or other egress for the Azure VM agent/Run Command and any installer downloads. NSG defaults still permit VirtualNetwork traffic; adapt network policy to your organization's requirements.
 
-VM, NIC, NSG and OS disk names must be unused. The app refuses detected collisions and What-If modifications/deletions. Incremental ARM deployment is used, with a fresh preflight immediately before creation. Concurrent changes by other tools can still race with validation.
+VM, NIC, NSG, OS disk and data disk names must be unused. The app refuses detected collisions and What-If modifications/deletions. Incremental ARM deployment is used, with a fresh preflight immediately before creation. Concurrent changes by other tools can still race with validation.
 
 The image version currently resolves to `latest`; an exported plan is a configuration recipe, not a fully immutable image/package lock. For identical rebuilds, retain the reviewed Git commit and extend the template to pin an exact image version.
 
@@ -145,7 +160,7 @@ The GUI reads a local Git checkout. It does not perform Git login, pull, push or
 Bundled packages:
 
 - **IIS Web Server:** installs IIS and management tools. Sites and certificates are separate configuration.
-- **Windows File Server:** installs the File Server role. Shares, ACLs and data disks are separate configuration.
+- **Windows File Server:** installs the File Server role. Configure data disks on their own tab. Shares and ACLs require separate configuration.
 - **Windows Server Backup:** installs the feature. Backup destinations, policies and schedules are separate configuration.
 - **Ubuntu Nginx:** installs the Nginx web server. Sites, TLS certificates and workload-specific network rules require separate configuration.
 - **Ubuntu base tools:** installs the common command-line tools defined in its reviewed package script.
@@ -171,7 +186,7 @@ The report schema excludes administrator usernames and passwords, SSH public and
 - The password remains a `SecureString` for Azure parameters and is not written to the plan, template, guest script or application log. Azure validates its complexity.
 - Guest logs and full package-result JSON are saved in `C:\ProgramData\AzureServerBuilder\Logs` on Windows or `/var/log/azure-server-builder` on Ubuntu. Run Command returns a bounded summary; a missing or failed status is treated as a failure.
 - If a package fails after VM creation, the VM and related resources remain for diagnosis. The app does not roll back or automatically delete partially created resources. It does not currently offer installation retry against an existing VM.
-- Deleting the VM alone retains the OS disk and NIC because their delete options are `Detach`; account for retained resources and charges during cleanup.
+- Deleting the VM alone retains the OS disk, data disks and NIC because their delete options are `Detach`; account for retained resources and charges during cleanup.
 - The desktop Activity view is in memory. Azure deployment history and guest files provide persistent records; central audit logging is not implemented.
 
 ## Validation
@@ -194,7 +209,7 @@ Az prerequisite tests exercise both package managers, partial installs, retries,
 
 ## Current limits
 
-This version builds new Windows and Ubuntu VMs. It does not include other Linux distributions, ARM64 images, Ubuntu Pro, SSH private-key generation/storage, domain join, Azure Compute Gallery images, availability zones, data disks, custom per-application parameter forms, automatic Git synchronization, negotiated pricing, quota increase requests, central approval workflows, monitoring/backup policy configuration or automatic cleanup. Customize reviewed package scripts and role profiles for server-specific configuration. These are natural extension points rather than completed features.
+This version builds new Windows and Ubuntu VMs. It does not include other Linux distributions, ARM64 images, Ubuntu Pro, SSH private-key generation/storage, domain join, Azure Compute Gallery images, availability zones, management of existing disks, custom per-application parameter forms, automatic Git synchronization, negotiated pricing, quota increase requests, central approval workflows, monitoring/backup policy configuration or automatic cleanup. Customize reviewed package scripts and role profiles for server-specific configuration. These are natural extension points rather than completed features.
 
 ## Microsoft references
 
